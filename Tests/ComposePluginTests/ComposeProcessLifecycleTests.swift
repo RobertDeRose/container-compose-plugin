@@ -82,8 +82,14 @@ struct ComposeProcessLifecycleTests {
         let io = ComposeProcessIO(stdin: nil, outputs: [output], drained: drained, console: nil, inputFlags: nil)
         try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
         try await io.waitForOutput()
+        #expect(Self.pipePeerClosed(output.fileHandleForWriting, events: POLLOUT))
         try io.close()
         try output.fileHandleForWriting.close()
+    }
+
+    private static func pipePeerClosed(_ handle: FileHandle, events: Int32) -> Bool {
+        var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(events), revents: 0)
+        return poll(&descriptor, 1, 0) == 1 && descriptor.revents & Int16(POLLHUP | POLLERR) != 0
     }
 
     @Test
