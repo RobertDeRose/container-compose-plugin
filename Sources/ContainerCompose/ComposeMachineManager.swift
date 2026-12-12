@@ -43,35 +43,20 @@ struct ComposeMachineManager: Sendable {
     func ensureReady(log: Logger) async throws -> MachineSnapshot {
         let health = try await ClientHealthCheck.ping()
         let configurationFiles = Self.configurationFiles(for: health)
-        let systemConfiguration = try await ConfigurationLoader.load(
+        let idlePolicy: ComposeIdleConfiguration = try await ConfigurationLoader.loadForPlugin(
             configurationFiles: configurationFiles
         )
-        let pluginConfiguration: ComposeConfiguration = try await ConfigurationLoader.loadForPlugin(
-            configurationFiles: configurationFiles
-        )
-        let image = ProcessInfo.processInfo.environment["CONTAINER_COMPOSE_MACHINE_IMAGE"] ?? ComposeConfiguration.defaultImage
-        guard ComposeConfiguration.isValidImage(image) else {
-            throw ContainerizationError(
-                .invalidArgument,
-                message: "Compose machine image reference is invalid"
-            )
-        }
         let initializationLock = try await ComposeMachineInitializationLock.acquire(appRoot: health.appRoot)
         defer { initializationLock.release() }
 
         let store = OwnershipStore(appRoot: health.appRoot)
         let (ownership, created) = try await ensureMachine(
-            image: image,
-            configuration: pluginConfiguration,
-            systemConfiguration: systemConfiguration,
+            configurationFiles: configurationFiles,
             store: store,
             log: log
         )
 
-        var snapshot = try await bootMachine(
-            newlyCreated: created,
-            log: log
-        )
+        var snapshot = try await bootMachine(newlyCreated: created)
         do {
             try await verifyOwnership(snapshot: snapshot, record: ownership, newlyCreated: created)
             if created { try store.saveNew(ownership) }
@@ -83,7 +68,7 @@ struct ComposeMachineManager: Sendable {
         try await waitForDocker(snapshot: snapshot, log: log)
         try await configureIdleShutdown(
             snapshot: snapshot,
-            seconds: pluginConfiguration.idleShutdownSeconds
+            seconds: idlePolicy.idleShutdownSeconds
         )
 
         if let ipAddress = snapshot.ipAddress {
@@ -99,10 +84,39 @@ struct ComposeMachineManager: Sendable {
         return snapshot
     }
 
+    enum MachinePlan: Equatable {
+        case reuse(OwnershipRecord)
+        case create(String)
+    }
+
+    /// Validates the existing identity before considering creation settings.
+    static func plan(existing: MachineSnapshot?, record: OwnershipRecord?, imageOverride: String?) throws -> MachinePlan {
+        if let existing {
+            guard let record else {
+                throw ContainerizationError(
+                    .exists,
+                    message: "machine 'compose' already exists without this plugin's ownership record; refusing adoption. See \(ComposeMachineOwnership.recoveryURL)"
+                )
+            }
+            try ComposeMachineOwnership.validate(existing, record: record)
+            return .reuse(record)
+        }
+        guard record == nil else {
+            throw ContainerizationError(
+                .invalidState,
+                message: "Compose ownership record exists but the machine is missing; refusing automatic recreation. See \(ComposeMachineOwnership.recoveryURL)"
+            )
+        }
+
+        let image = imageOverride ?? ComposeConfiguration.defaultImage
+        guard ComposeConfiguration.isValidImage(image) else {
+            throw ContainerizationError(.invalidArgument, message: "Compose machine image reference is invalid")
+        }
+        return .create(image)
+    }
+
     private func ensureMachine(
-        image: String,
-        configuration: ComposeConfiguration,
-        systemConfiguration: ContainerSystemConfig,
+        configurationFiles: [FilePath],
         store: OwnershipStore,
         log: Logger
     ) async throws -> (OwnershipRecord, Bool) {
@@ -114,23 +128,15 @@ struct ComposeMachineManager: Sendable {
             guard contains(error, code: .notFound) else { throw error }
             existing = nil
         }
-        if let existing {
-            guard let record else {
-                throw ContainerizationError(
-                    .exists,
-                    message: "machine 'compose' already exists without this plugin's ownership record; refusing adoption. See docs/migration.md"
-                )
-            }
-            try ComposeMachineOwnership.validate(existing, record: record)
-            return (record, false)
+        let image: String
+        switch try Self.plan(existing: existing, record: record, imageOverride: ProcessInfo.processInfo.environment["CONTAINER_COMPOSE_MACHINE_IMAGE"]) {
+        case .reuse(let ownership):
+            return (ownership, false)
+        case .create(let reference):
+            image = reference
         }
-        guard record == nil else {
-            throw ContainerizationError(
-                .invalidState,
-                message: "Compose ownership record exists but the machine is missing; refusing automatic recreation. See docs/migration.md"
-            )
-        }
-
+        let configuration: ComposeConfiguration = try await ConfigurationLoader.loadForPlugin(configurationFiles: configurationFiles)
+        let systemConfiguration = try await ConfigurationLoader.load(configurationFiles: configurationFiles)
         let machineConfiguration: MachineConfiguration
         let resources: MachineResources?
         let noProgress: ProgressUpdateHandler = { _ in }
@@ -178,7 +184,7 @@ struct ComposeMachineManager: Sendable {
         return (ComposeMachineOwnership.record(for: snapshot), true)
     }
 
-    private func bootMachine(newlyCreated: Bool, log: Logger) async throws -> MachineSnapshot {
+    private func bootMachine(newlyCreated: Bool) async throws -> MachineSnapshot {
         let booted = try await machineClient.boot(id: Self.machineID, dynamicEnv: [:])
         // Booting a running machine returns the state cached when it started,
         // which predates the user initialization done by its creator. Inspect
@@ -186,7 +192,8 @@ struct ComposeMachineManager: Sendable {
         let snapshot = booted.initialized ? booted : try await machineClient.inspect(id: Self.machineID)
         guard !snapshot.initialized else { return snapshot }
         guard newlyCreated else {
-            throw ContainerizationError(.invalidState, message: "owned Compose machine has lost its initialization marker; refusing reprovisioning")
+            throw ContainerizationError(
+                .invalidState, message: "owned Compose machine has lost its initialization marker; refusing reprovisioning. See \(ComposeMachineOwnership.recoveryURL)")
         }
         do {
             let environment = Dictionary(
@@ -220,10 +227,10 @@ struct ComposeMachineManager: Sendable {
 
     static let idleShutdownEnvironmentFile = "/etc/container/compose-idle-shutdown.env"
 
-    /// Applies the idle policy to the guest watcher. The environment file is
-    /// only left changed once the watcher has restarted with it: a failed
-    /// restart puts the previous file back (or removes a new one), so the
-    /// next invocation sees the policy that is still running and retries.
+    /// Applies the idle policy to the guest watcher.
+    ///
+    /// A failed restart restores the previous environment file so the next
+    /// invocation retries the change.
     static func idleShutdownScript(
         seconds: Int,
         environmentFile: String = idleShutdownEnvironmentFile,

@@ -1,6 +1,7 @@
 // Copyright © 2026 Robert DeRose and the container-compose-plugin contributors.
 // SPDX-License-Identifier: Apache-2.0
 
+import ComposeSupport
 import ContainerizationError
 import Darwin
 import Foundation
@@ -23,7 +24,7 @@ final class ComposeMachineInitializationLock: @unchecked Sendable {
         appRoot: URL,
         retryInterval: Duration = .milliseconds(100)
     ) async throws -> ComposeMachineInitializationLock {
-        let directory = appRoot.appendingPathComponent("plugin-state/compose", isDirectory: true)
+        let directory = OwnershipStore(appRoot: appRoot).directory
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let path = directory.appendingPathComponent("compose-machine-init.lock")
         let descriptor = open(path.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -43,11 +44,7 @@ final class ComposeMachineInitializationLock: @unchecked Sendable {
                         message: "failed to acquire Compose machine initialization lock: \(String(cString: strerror(errno)))"
                     )
                 }
-                do {
-                    try await Task.sleep(for: retryInterval)
-                } catch is CancellationError {
-                    throw CancellationError()
-                }
+                try await Task.sleep(for: retryInterval)
             }
         } catch {
             lock.release()

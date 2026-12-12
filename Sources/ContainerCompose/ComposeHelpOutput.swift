@@ -7,10 +7,10 @@ import Foundation
 enum ComposeHelpOutput {
     private static let helpFlags: Set<String> = ["--help", "-h"]
 
-    /// Returns whether the forwarded arguments are exactly a Compose help
-    /// request: `help`, `help <subcommand>`, or `<subcommand> --help|-h`.
-    /// Anything longer is left alone so a guest program's own `--help`
-    /// output (for example `exec api python --help`) is never rewritten.
+    /// Recognizes standalone Compose help requests.
+    ///
+    /// Only rewrite `help`, `help <subcommand>` and `<subcommand> --help|-h`. A
+    /// longer invocation may request help from a guest program.
     static func isHelpRequest(_ arguments: [String]) -> Bool {
         switch arguments.count {
         case 1:
@@ -25,9 +25,10 @@ enum ComposeHelpOutput {
         }
     }
 
-    /// Streaming, line-buffered rewrite of `docker compose` to
-    /// `container compose`. Bytes are passed through unchanged otherwise, so
-    /// non-UTF-8 output is preserved.
+    /// Streaming, line-buffered rewrite of `docker compose` to `container compose`.
+    ///
+    /// Bytes are passed through unchanged otherwise, so non-UTF-8 output is
+    /// preserved.
     final class Rewriter: @unchecked Sendable {
         private static let target = Data("docker compose".utf8)
         private static let replacement = Data("container compose".utf8)

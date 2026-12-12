@@ -1,14 +1,14 @@
 // Copyright © 2026 Robert DeRose and the container-compose-plugin contributors.
 // SPDX-License-Identifier: Apache-2.0
 
+import ComposeSupport
 import ContainerAPIClient
 import ContainerResource
 import Darwin
 import Foundation
 import Logging
 
-/// Relays a host connection through the stdin and stdout of a guest process,
-/// for both the Docker socket and published ports.
+/// Relays a Docker socket or published port connection through guest stdio.
 ///
 /// The guest process's stdin and stdout are pipes that this process copies
 /// to and from the connection. The runtime turns a closed stdin pipe into
@@ -17,149 +17,189 @@ import Logging
 enum ComposeGuestBridge {
     static let outputDrainTimeout: Duration = .seconds(3)
     static let disconnectPollInterval: Duration = .seconds(1)
-    /// How long the guest process gets after SIGTERM before SIGKILL.
-    static let terminationGracePeriod: Duration = .seconds(2)
 
-    /// Starts a guest process and relays `connection` through its stdin and
-    /// stdout, then closes the connection. Throws, leaving the connection
-    /// open, when the process cannot be started.
+    /// Starts a guest relay and takes ownership of the connection on success.
+    ///
+    /// - Throws: A startup error, leaving the connection open for a retry.
     static func bridge(_ connection: Int32, containerID: String, configuration: ProcessConfiguration, log: Logger) async throws {
-        // An XPC connection does not survive an API server restart, so each
-        // bridge uses a new one.
-        let client = ComposeProcessClient()
-        let input = try ComposeRelayPipe()
-        let output = try ComposeRelayPipe()
-        let process = try await client.createProcess(
-            containerId: containerID,
-            processId: UUID().uuidString.lowercased(),
-            configuration: configuration,
-            stdio: [input.takeReadEnd(), output.takeWriteEnd(), nil]
-        )
-        try await process.start()
-        await relay(connection, process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: log)
-        withExtendedLifetime(client) {}
+        let guest = try await ComposePipedProcess.start(containerID: containerID, configuration: configuration, log: log)
+        await relay(connection, process: guest.process, input: guest.input, output: guest.output, log: log)
     }
 
-    /// Copies between the client and the guest process until both finish,
-    /// then closes all three descriptors.
+    /// Relays guest stdio until exit, disconnect or a failed wait.
     ///
-    /// The guest process is ended when the client goes away or a copy fails,
-    /// with the same bounded escalation as a cancelled Compose command: a
-    /// SIGTERM it ignores, or that cannot be delivered, is followed by
-    /// SIGKILL after `gracePeriod`, and each request has its own timeout.
+    /// The relay owns all three descriptors. Client EOF closes only guest
+    /// stdin. A guest that stops reading can still send a response. After
+    /// guest output EOF, allow one grace period for the exit reply before
+    /// requesting termination.
     static func relay(
         _ connection: Int32,
         process: any ClientProcess,
         input: Int32,
         output: Int32,
         disconnectPollInterval: Duration = Self.disconnectPollInterval,
-        gracePeriod: Duration = Self.terminationGracePeriod,
+        gracePeriod: Duration = ProcessCancellationController.defaultGracePeriod,
+        outputDrainTimeout: Duration = Self.outputDrainTimeout,
         log: Logger
     ) async {
-        let termination = ProcessCancellationController(process: process, gracePeriod: gracePeriod, log: log)
-        let clientToGuest = Task {
-            _ = await Self.onThread { Self.pump(from: connection, to: input) }
-            // EOF from the client, half-close included, becomes EOF on the
-            // guest's stdin, which forwards it to the daemon.
-            _ = close(input)
+        defer {
+            _ = close(output)
+            _ = close(connection)
         }
-        let guestToClient = Task {
-            let end = await Self.onThread { Self.pump(from: output, to: connection) }
-            switch end {
-            case .endOfInput:
-                _ = shutdown(connection, SHUT_WR)
-            case .writeFailed, .readFailed:
-                termination.cancel()
+        let termination = ProcessCancellationController(process: process, gracePeriod: gracePeriod, log: log)
+        let wake: ComposeRelayPipe
+        do {
+            wake = try ComposeRelayPipe()
+            // A readiness check alone cannot prevent a large write blocking.
+            for fd in [connection, input, output] {
+                _ = try ComposeOSFile(fd: fd).makeNonBlocking()
+            }
+        } catch {
+            _ = close(input)
+            log.warning("Cannot set up relay I/O", metadata: ["error": "\(error)"])
+            termination.cancel()
+            await termination.waitForCompletion()
+            return
+        }
+        let wakeWriter = wake.takeWriteEnd()
+        let wakeReader = wake.takeOwnedEnd()
+        defer { _ = close(wakeReader) }
+
+        enum Event {
+            case exited
+            case waitFailed(any Error)
+            case disconnected
+            case outputEnded
+            case exitDeadline
+        }
+        let (events, end) = AsyncStream.makeStream(of: Event.self)
+        let waiter = Task {
+            do {
+                _ = try await process.wait()
+                termination.processExited()
+                end.yield(.exited)
+            } catch {
+                end.yield(.waitFailed(error))
             }
         }
-        // The guest process outlives a vanished client while the daemon
-        // keeps a quiet stream open (for example `events`), so stop it then.
+        let clientToGuest = Task {
+            let result = await onThread { pump(from: connection, to: input, wake: wakeReader) }
+            _ = close(input)
+            if result == .readFailed { end.yield(.disconnected) }
+        }
+        let guestToClient = Task {
+            let result = await onThread { pump(from: output, to: connection, wake: wakeReader) }
+            end.yield(result == .endOfInput ? .outputEnded : .disconnected)
+        }
+        // A quiet Docker event stream may never write to a disconnected client.
         let monitor = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(for: disconnectPollInterval)
-                if !Task.isCancelled, Self.peerClosed(connection) {
-                    termination.cancel()
+                do { try await Task.sleep(for: disconnectPollInterval) } catch { return }
+                if peerClosed(connection) {
+                    end.yield(.disconnected)
                     return
                 }
             }
         }
-        do {
-            _ = try await process.wait()
-            termination.processExited()
-        } catch {
-            // Only a successful wait confirms exit. The process may still be
-            // running, so end it if the service can still be reached.
-            log.warning("Waiting for the guest relay failed; stopping it", metadata: ["error": "\(error)"])
-            termination.cancel()
-        }
+        var iterator = events.makeAsyncIterator()
+        var event = await iterator.next()
         monitor.cancel()
         await monitor.value
-        // Output written before exit is still in the pipe. Deliver it, but do
-        // not let a pipe the runtime has not closed hold the client open.
-        _ = await Self.completes(guestToClient, within: Self.outputDrainTimeout)
-        // Wakes the client-to-guest copy and ends the client's stream.
+        if case .outputEnded = event {
+            // Our own SHUT_WR also makes a zero-length send report EPIPE.
+            // Stop probing first, then give the exit reply time to arrive.
+            _ = shutdown(connection, SHUT_WR)
+            let deadline = Task {
+                do { try await Task.sleep(for: gracePeriod) } catch { return }
+                end.yield(.exitDeadline)
+            }
+            event = await iterator.next()
+            deadline.cancel()
+        }
+        end.finish()
+
+        if case .waitFailed(let error) = event {
+            log.warning("Waiting for the guest relay failed", metadata: ["error": "\(error)"])
+        }
+        if !termination.exitConfirmed {
+            termination.cancel()
+            await termination.waitForCompletion()
+            if !termination.exitConfirmed {
+                log.warning("Guest relay exit unconfirmed after termination", metadata: ["id": "\(process.id)"])
+            }
+        }
+        // An unconfirmed wait can ignore cancellation. Neither copy task
+        // depends on that reply, and both must finish before descriptors close.
+        waiter.cancel()
+        _ = await completes(guestToClient, within: outputDrainTimeout)
+        try? wakeWriter.close()
         _ = shutdown(connection, SHUT_RDWR)
         await clientToGuest.value
-        // A copy still blocked on the output pipe ends when the runtime
-        // closes it, and may then still write to or shut down the client
-        // socket. Release both descriptors only after it finishes so neither
-        // number is reused by another connection while it is in use.
-        Task {
-            await guestToClient.value
-            _ = close(output)
-            _ = close(connection)
-            await termination.waitForCompletion()
-        }
+        await guestToClient.value
     }
 
     enum PumpEnd: Equatable {
         case endOfInput
         case readFailed
         case writeFailed
+        case cancelled
     }
 
-    /// Copies bytes until the source reaches EOF or either side fails.
-    static func pump(from source: Int32, to destination: Int32) -> PumpEnd {
+    /// Copies bytes until EOF, an I/O error or closure of the wake pipe.
+    ///
+    /// Interruptible copies require nonblocking descriptors. Omit the wake
+    /// pipe only for blocking copies.
+    static func pump(from source: Int32, to destination: Int32, wake: Int32 = -1) -> PumpEnd {
         var buffer = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
+            guard ready(source, for: POLLIN, wake: wake) else { return .cancelled }
             let count = buffer.withUnsafeMutableBytes { read(source, $0.baseAddress, $0.count) }
-            if count == 0 {
-                return .endOfInput
-            }
+            if count == 0 { return .endOfInput }
             if count < 0 {
-                if errno == EINTR { continue }
+                if errno == EINTR || (wake >= 0 && errno == EAGAIN) { continue }
                 return .readFailed
             }
             var offset = 0
             while offset < count {
+                guard ready(destination, for: POLLOUT, wake: wake) else { return .cancelled }
                 let written = buffer.withUnsafeBytes { bytes -> Int in
                     guard let base = bytes.baseAddress else { return -1 }
                     return write(destination, base + offset, count - offset)
                 }
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    return .writeFailed
-                }
+                if written < 0, errno == EINTR || (wake >= 0 && errno == EAGAIN) { continue }
+                guard written > 0 else { return .writeFailed }
                 offset += written
             }
         }
     }
 
+    private static func ready(_ fd: Int32, for event: Int32, wake: Int32) -> Bool {
+        guard wake >= 0 else { return true }
+        var descriptors = [
+            pollfd(fd: fd, events: Int16(event), revents: 0),
+            pollfd(fd: wake, events: Int16(POLLIN), revents: 0),
+        ]
+        while true {
+            let count = poll(&descriptors, 2, -1)
+            if count < 0, errno == EINTR { continue }
+            return count > 0 && descriptors[1].revents == 0
+        }
+    }
+
     /// Waits for `task` for at most `timeout`, and returns whether it finished.
-    /// Unlike `Timeout.run`, whose task group waits for its operation even
-    /// after the deadline, this returns at the deadline while a blocked copy
-    /// (which ignores cancellation) keeps running.
+    ///
+    /// The caller can wake a blocked copy when the deadline expires, then join it.
     static func completes(_ task: Task<Void, Never>, within timeout: Duration) async -> Bool {
-        let once = ComposeResumeOnce()
-        return await withCheckedContinuation { continuation in
-            Task {
-                await task.value
-                once.resume(continuation, returning: true)
+        do {
+            try await AsyncReply.wait(timeout: timeout) { reply in
+                Task {
+                    await task.value
+                    reply(.success(()))
+                }
             }
-            Task {
-                try? await Task.sleep(for: timeout)
-                once.resume(continuation, returning: false)
-            }
+            return true
+        } catch {
+            return false
         }
     }
 
@@ -172,34 +212,57 @@ enum ComposeGuestBridge {
         }
     }
 
-    /// Returns whether the client has closed both directions. A client that
-    /// only shut down writing (hijacked attach after stdin EOF) still reads.
-    /// A Unix socket reports a full close at once; a TCP connection only
+    /// Returns whether the client has closed both directions.
+    ///
+    /// A client that only shut down writing (hijacked attach after stdin EOF) still
+    /// reads. A Unix socket reports a full close at once; a TCP connection only
     /// after keepalive finds the peer gone (see `ComposePortListener`).
     static func peerClosed(_ connection: Int32) -> Bool {
         send(connection, "", 0, 0) < 0 && errno == EPIPE
     }
 }
 
-/// Resumes a continuation from whichever of several tasks gets there first.
-final class ComposeResumeOnce: @unchecked Sendable {
-    private let lock = NSLock()
-    private var resumed = false
+/// A running guest process with two descriptors owned by its caller.
+struct ComposePipedProcess {
+    let process: any ClientProcess
+    let input: Int32
+    let output: Int32
 
-    func resume<T: Sendable>(_ continuation: CheckedContinuation<T, Never>, returning value: T) {
-        let first = lock.withLock {
-            defer { resumed = true }
-            return !resumed
-        }
-        if first {
-            continuation.resume(returning: value)
+    /// Starts one guest process on a fresh connection to survive API server restarts.
+    ///
+    /// - Returns: The started process and the local ends of its stdin and stdout pipes.
+    /// - Throws: An allocation, transfer or startup error after cleaning up local resources.
+    static func start(containerID: String, configuration: ProcessConfiguration, log: Logger) async throws -> Self {
+        let input = try ComposeRelayPipe()
+        let output = try ComposeRelayPipe()
+        let process = try await ComposeProcessClient().createProcess(
+            containerId: containerID,
+            processId: UUID().uuidString.lowercased(),
+            configuration: configuration,
+            stdio: [input.takeReadEnd(), output.takeWriteEnd(), nil]
+        )
+        try await start(process, log: log)
+        return Self(process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
+    }
+
+    static func start(_ process: any ClientProcess, log: Logger) async throws {
+        do {
+            try await process.start()
+        } catch {
+            // Lost acknowledgement can leave a running process behind.
+            let termination = ProcessCancellationController(process: process, log: log)
+            termination.cancel()
+            await termination.waitForCompletion()
+            throw error
         }
     }
 }
 
-/// A pipe whose guest end is transferred to the runtime and whose other end
-/// this process owns as a raw descriptor.
-final class ComposeRelayPipe: @unchecked Sendable {
+/// Owns a close-on-exec pipe until both ends have been handed off.
+///
+/// A single startup task takes the guest end first, then the local end once
+/// startup succeeds. Deinitialization closes any end still held on failure.
+final class ComposeRelayPipe {
     private var readEnd: Int32
     private var writeEnd: Int32
 
@@ -220,19 +283,21 @@ final class ComposeRelayPipe: @unchecked Sendable {
         if writeEnd >= 0 { _ = close(writeEnd) }
     }
 
-    /// Returns the read end for transfer; `createProcess` closes it.
+    /// Transfers the read end to `createProcess` for one use.
     func takeReadEnd() -> FileHandle {
         defer { readEnd = -1 }
         return FileHandle(fileDescriptor: readEnd, closeOnDealloc: true)
     }
 
-    /// Returns the write end for transfer; `createProcess` closes it.
+    /// Transfers the write end to a file handle that closes it on release.
     func takeWriteEnd() -> FileHandle {
         defer { writeEnd = -1 }
         return FileHandle(fileDescriptor: writeEnd, closeOnDealloc: true)
     }
 
-    /// Returns the end that was not transferred. The caller must close it.
+    /// Returns the end that was not transferred.
+    ///
+    /// The caller must close it.
     func takeOwnedEnd() -> Int32 {
         if readEnd >= 0 {
             defer { readEnd = -1 }

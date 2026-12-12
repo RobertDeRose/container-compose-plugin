@@ -239,6 +239,7 @@ struct ComposePortForwarderTests {
 
     /// Runs the relay script with the host's bash and a host socat.
     private static func runRelay(port: UInt16, input: Data, halfClose: Bool) async throws -> (Data?, Bool) {
+        let hostSocat = try #require(Self.hostSocat)
         let configuration = ComposePortForwarder.relayConfiguration(address: "127.0.0.1", port: port)
         let stdin = try closeOnExecPipe()
         let stdout = try closeOnExecPipe()
@@ -281,7 +282,7 @@ struct ComposePortForwarderTests {
         return (output, exited)
     }
 
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: hostSocat)))
+    @Test(.enabled(if: hostSocat != nil))
     func relayKeepsReadingAfterTheClientHalfCloses() async throws {
         let server = try TCPServer()
         defer { server.close() }
@@ -313,7 +314,7 @@ struct ComposePortForwarderTests {
 
     /// A close-delimited reply must end, and the relay exit, while the
     /// client still has its writing side open.
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: hostSocat)))
+    @Test(.enabled(if: hostSocat != nil))
     func relayEndsWhenTheServerCloses() async throws {
         let server = try TCPServer()
         defer { server.close() }
@@ -336,7 +337,9 @@ struct ComposePortForwarderTests {
         #expect(exited)
     }
 
-    static let hostSocat = "/opt/homebrew/bin/socat"
+    static let hostSocat = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":")
+        .map { URL(fileURLWithPath: String($0)).appendingPathComponent("socat").path }
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
 
     @Test
     func listenerServesBothLoopbackAddresses() async throws {
@@ -526,6 +529,24 @@ struct ComposePortForwarderTests {
         #expect(source.stopped)
     }
 
+    @Test
+    func stopReleasesThePublishedPortBeforeReturning() async throws {
+        let port = try TCPServer.freePort()
+        let source = ScriptedPortSource(states: [.running(containerID: "machine")], targets: [port: "127.0.0.1"])
+        let forwarder = Self.makeForwarder(source: source)
+        let running = Task { await forwarder.run() }
+        defer {
+            forwarder.stop()
+            running.cancel()
+        }
+        try await waitUntil { forwarder.forwardedPorts == [port] }
+        forwarder.stop()
+        let replacement = try ComposePortListener.bind(port: port) { close($0) }
+        defer { replacement.close() }
+        await running.value
+        #expect(forwarder.forwardedPorts.isEmpty)
+    }
+
     private static func makeForwarder(source: ScriptedPortSource) -> ComposePortForwarder {
         let log = Logger(label: "test.port-forwarder")
         return ComposePortForwarder(
@@ -538,7 +559,7 @@ struct ComposePortForwarderTests {
     }
 }
 
-/// Polls `condition` for up to five seconds. Shared by the forwarder tests.
+/// Polls the condition for up to five seconds.
 func waitUntil(_ condition: () async -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(5)
     while !(await condition()) {
@@ -570,19 +591,23 @@ actor ScriptedClientProcess: ClientProcess {
     nonisolated let id = "scripted"
     private let exitOn: Int32?
     private let closingOnExit: Int32?
+    private let startFails: Bool
     private let waitFails: Bool
     private(set) var signals: [Int32] = []
     private var exited = false
     private var descriptorClosed = false
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
-    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, waitFails: Bool = false) {
+    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, startFails: Bool = false, waitFails: Bool = false) {
         self.exitOn = exitOn
         self.closingOnExit = closingOnExit
+        self.startFails = startFails
         self.waitFails = waitFails
     }
 
-    func start() async throws {}
+    func start() async throws {
+        if startFails { throw ContainerizationError(.interrupted, message: "missing start reply") }
+    }
     func resize(_ size: Terminal.Size) async throws {}
 
     func kill(_ signal: Int32) async throws {
@@ -622,9 +647,9 @@ actor ScriptedClientProcess: ClientProcess {
     }
 }
 
-/// A port source whose machine states are scripted and whose watchers end
-/// when the test says so. Once the states are used up, the state check
-/// parks until the forwarder stops.
+/// A port source whose machine states are scripted and whose watchers end when the test says so.
+///
+/// Once the states are used up, the state check parks until the forwarder stops.
 private final class ScriptedPortSource: ComposePortSource, @unchecked Sendable {
     private let lock = NSLock()
     private var states: [ComposePortForwarder.MachineState]
@@ -699,11 +724,10 @@ private final class AcceptedPeers: @unchecked Sendable {
     var values: [Bool] { lock.withLock { peers } }
 }
 
-/// A blocking IPv4 loopback listener on an ephemeral port.
-/// A child that inherits only the given stdio. Foundation's `Process` passes
-/// on every inheritable descriptor, so a pipe end another test is about to
-/// close can stay open in its child, and an EOF that test waits for never
-/// comes.
+/// A child process that inherits only its specified standard streams.
+///
+/// Leaking a descriptor across a concurrent spawn can prevent another test from
+/// seeing EOF.
 struct IsolatedChild: Sendable {
     let pid: pid_t
 
@@ -801,6 +825,7 @@ func closeOnExecPipe() throws -> [Int32] {
     return descriptors
 }
 
+/// A blocking IPv4 loopback listener on an ephemeral port.
 private struct TCPServer: Sendable {
     let descriptor: Int32
     let port: UInt16
@@ -833,9 +858,9 @@ private struct TCPServer: Sendable {
         return server.port
     }
 
-    /// Accepts a connection that a process spawned by a concurrent test
-    /// cannot inherit, so closing it reaches the peer. Darwin has no
-    /// accept4, so a spawn between the two calls can still inherit it;
+    /// Accepts a connection that a process spawned by a concurrent test cannot inherit, so closing it reaches the peer.
+    ///
+    /// Darwin has no accept4, so a spawn between the two calls can still inherit it;
     /// tests spawn with POSIX_SPAWN_CLOEXEC_DEFAULT, which passes only stdio.
     func acceptOne() -> Int32 {
         let connection = accept(descriptor, nil, nil)

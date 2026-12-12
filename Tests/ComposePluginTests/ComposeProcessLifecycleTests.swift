@@ -2,17 +2,90 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import ContainerAPIClient
+import ContainerXPC
 import ContainerizationError
 import ContainerizationOS
 import Darwin
 import Foundation
 import Logging
 import Testing
+import XPC
 
 @testable import ContainerCompose
 
 @Suite("Compose process lifecycle")
 struct ComposeProcessLifecycleTests {
+    @Test
+    func lostStartupReplyStillTerminatesTheGuest() async {
+        let process = ScriptedClientProcess(startFails: true)
+        await #expect(throws: ContainerizationError.self) {
+            try await ComposePipedProcess.start(process, log: Logger(label: "test.start"))
+        }
+        #expect(await process.signals == [SIGTERM, SIGKILL])
+    }
+
+    @Test(arguments: [true, false])
+    func transferClosesEveryLocalHandle(partialFailure: Bool) throws {
+        let pipes = [Pipe(), Pipe(), Pipe()]
+        let handles = pipes.map { $0.fileHandleForWriting }
+        let second = handles[1].fileDescriptor
+        try autoreleasepool {
+            let message = XPCMessage(route: "test")
+            if partialFailure {
+                #expect(throws: ContainerizationError.self) {
+                    try ComposeProcessClient.transfer(handles, to: message) { fd in
+                        fd == second ? nil : xpc_fd_create(fd)
+                    }
+                }
+            } else {
+                try ComposeProcessClient.transfer(handles, to: message)
+            }
+        }
+        // Once XPC releases its copies, every reader should see EOF even
+        // though the original FileHandle objects are still alive.
+        for pipe in pipes {
+            var reader = pollfd(fd: pipe.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            try #require(poll(&reader, 1, 1000) == 1)
+            #expect(reader.revents & Int16(POLLHUP) != 0)
+        }
+    }
+
+    @Test
+    func outputDrainsBothStreamsAndRewritesOnlyStdout() async throws {
+        let stdout = Pipe()
+        let stderr = Pipe()
+        let (drained, completion) = AsyncStream<Void>.makeStream()
+        let outputs = [
+            ComposeProcessIO.output(to: stdout.fileHandleForWriting, rewriter: .init(), completion: completion),
+            ComposeProcessIO.output(to: stderr.fileHandleForWriting, rewriter: nil, completion: completion),
+        ]
+        let io = ComposeProcessIO(stdin: nil, outputs: outputs, drained: drained, console: nil, inputFlags: nil)
+        for output in outputs {
+            try output.fileHandleForWriting.write(contentsOf: Data("docker comp".utf8))
+            try output.fileHandleForWriting.write(contentsOf: Data("ose\ndocker compose".utf8))
+            try output.fileHandleForWriting.close()
+        }
+        try await io.waitForOutput()
+        try io.close()
+        try stdout.fileHandleForWriting.close()
+        try stderr.fileHandleForWriting.close()
+        #expect(try stdout.fileHandleForReading.readToEnd() == Data("container compose\ncontainer compose".utf8))
+        #expect(try stderr.fileHandleForReading.readToEnd() == Data("docker compose\ndocker compose".utf8))
+    }
+
+    @Test
+    func failedHostWriteEndsTheOutputStream() async throws {
+        let destination = Pipe()
+        let (drained, completion) = AsyncStream<Void>.makeStream()
+        // Writing to a read end fails without sending SIGPIPE to the test process.
+        let output = ComposeProcessIO.output(to: destination.fileHandleForReading, rewriter: nil, completion: completion)
+        let io = ComposeProcessIO(stdin: nil, outputs: [output], drained: drained, console: nil, inputFlags: nil)
+        try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
+        try await io.waitForOutput()
+        try io.close()
+        try output.fileHandleForWriting.close()
+    }
+
     @Test
     func captureCancellationKillsBeforeStartupAcknowledgement() async throws {
         let process = MockClientProcess()
@@ -52,6 +125,42 @@ struct ComposeProcessLifecycleTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(await process.recordedSignals() == [SIGKILL])
+    }
+
+    @Test
+    func failedWaitIsReportedWhileBothWritersRemainOpen() async throws {
+        let stdout = Pipe()
+        let stderr = Pipe()
+        defer {
+            try? stdout.fileHandleForWriting.close()
+            try? stderr.fileHandleForWriting.close()
+        }
+        do {
+            _ = try await ComposeProcessRunner.capture(
+                process: ScriptedClientProcess(waitFails: true), stdout: stdout, stderr: stderr,
+                timeout: .seconds(2), maxOutputBytes: 1_024
+            )
+            Issue.record("Capture ignored a failed wait")
+        } catch let error as ContainerizationError {
+            #expect(error.isCode(.interrupted))
+        }
+    }
+
+    @Test
+    func successfulCaptureDrainsBothStreamsInDisplayOrder() async throws {
+        let stdout = Pipe()
+        let stderr = Pipe()
+        stderr.fileHandleForWriting.write(Data("diagnostic".utf8))
+        try stderr.fileHandleForWriting.close()
+        stdout.fileHandleForWriting.write(Data("out".utf8))
+        try stdout.fileHandleForWriting.close()
+
+        let result = try await ComposeProcessRunner.capture(
+            process: MockClientProcess(), stdout: stdout, stderr: stderr,
+            timeout: .seconds(2), maxOutputBytes: 1_024
+        )
+        #expect(result.exitCode == 0)
+        #expect(result.output == "outdiagnostic")
     }
 
     @Test

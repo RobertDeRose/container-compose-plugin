@@ -45,13 +45,13 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
 
     private static let heartbeatBeats = Int(heartbeatInterval.components.seconds) / scanInterval
 
-    /// Prints `ports <address>/<port> ...` for the TCP `docker-proxy`
-    /// bindings at start, on every change, and every heartbeat. It exits at
-    /// EOF on stdin, which the runtime delivers when the forwarder closes its
-    /// end of the input pipe, even if a kill request cannot reach the
-    /// runtime. Background commands get `/dev/null` as stdin, so the original
-    /// stdin is passed through descriptor 3. SIGKILL, because an inherited
-    /// ignored SIGTERM would leave the watcher running.
+    /// Prints `ports <address>/<port> ...` for the TCP `docker-proxy` bindings at start, on every change, and every heartbeat.
+    ///
+    /// It exits at EOF on stdin, which the runtime delivers when the forwarder
+    /// closes its end of the input pipe, even if a kill request cannot reach the
+    /// runtime. Background commands get `/dev/null` as stdin, so the original stdin
+    /// is passed through descriptor 3. SIGKILL, because an inherited ignored SIGTERM
+    /// would leave the watcher running.
     static let watchScript = """
         exec 3<&0
         { cat <&3 >/dev/null; kill -9 $$; } &
@@ -84,23 +84,17 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         done
         """
 
-    static let watchConfiguration = ProcessConfiguration(
-        executable: "/bin/sh",
-        arguments: ["-c", watchScript],
-        environment: ComposeEnvironment.guestDaemonEnvironmentEntries,
-        workingDirectory: "/",
-        terminal: false,
-        user: .id(uid: 0, gid: 0)
-    )
+    static let watchConfiguration = ComposeEnvironment.daemonProcess(executable: "/bin/sh", arguments: ["-c", watchScript])
 
     private let log: Logger
     private let lock = NSLock()
     private var stopped = false
     private var watcher: (any ClientProcess)?
     private var foreignReported = false
-    /// The backing container whose guest token last matched. The marker is
-    /// written once per machine and a container exists for one boot, so the
-    /// check is made once per boot: the runtime keeps a record of every exec
+    /// The backing container whose guest token last matched.
+    ///
+    /// The marker is written once per machine and a container exists for one boot,
+    /// so the check is made once per boot: the runtime keeps a record of every exec
     /// process until the machine stops.
     private var verifiedContainerID: String?
 
@@ -162,31 +156,14 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         containerID: String,
         report: @escaping @Sendable ([UInt16: String]) async -> Void
     ) async -> ComposePortForwarder.WatchOutcome {
-        let client = ComposeProcessClient()
-        let process: any ClientProcess
-        let reader: Int32
-        let lifeline: Int32
+        let guest: ComposePipedProcess
         do {
-            let input = try ComposeRelayPipe()
-            let output = try ComposeRelayPipe()
-            process = try await client.createProcess(
-                containerId: containerID,
-                processId: UUID().uuidString.lowercased(),
-                configuration: Self.watchConfiguration,
-                stdio: [input.takeReadEnd(), output.takeWriteEnd(), nil]
-            )
-            lifeline = input.takeOwnedEnd()
-            do {
-                try await process.start()
-            } catch {
-                _ = close(lifeline)
-                throw error
-            }
-            reader = output.takeOwnedEnd()
+            guest = try await ComposePipedProcess.start(containerID: containerID, configuration: Self.watchConfiguration, log: log)
         } catch {
             log.debug("Cannot start the published port watcher", metadata: ["error": "\(error)"])
             return .notStarted
         }
+        let process = guest.process
         let alreadyStopped = lock.withLock {
             watcher = process
             return stopped
@@ -195,8 +172,7 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         if alreadyStopped {
             try? await process.kill(SIGKILL)
         }
-        defer { withExtendedLifetime(client) {} }
-        return await Self.follow(process: process, reader: reader, lifeline: lifeline, report: report)
+        return await Self.follow(process: process, reader: guest.output, lifeline: guest.input, report: report)
     }
 
     /// Applies the watcher's reports until it ends, and works out how.
@@ -296,10 +272,11 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         case stalled
     }
 
-    /// Reads lines on a dedicated thread until EOF, a read error, no input
-    /// for `timeout`, or the stream's termination (its consumer was
-    /// cancelled), then closes `descriptor`. Only that thread closes it, so
-    /// its number cannot be reused while it is still being read.
+    /// Reads a line stream on a dedicated thread.
+    ///
+    /// The reader closes `descriptor` on EOF, a read error, an inactivity timeout or
+    /// cancellation. Only the reader closes it so the descriptor cannot be reused
+    /// during a read.
     static func lines(from descriptor: Int32, timeout: Duration) -> AsyncStream<LineEvent> {
         AsyncStream { continuation in
             // Termination closes the write end, which wakes the thread's poll.
@@ -382,10 +359,11 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         return bindings.mapValues(target(for:))
     }
 
-    /// Chooses where to connect for a port published on `addresses`. A
-    /// wildcard binding also listens on loopback; otherwise loopback is
-    /// preferred over an address on the machine's network, so one port bound
-    /// to several addresses resolves the same way every time.
+    /// Chooses where to connect for a port published on `addresses`.
+    ///
+    /// A wildcard binding also listens on loopback; otherwise loopback is preferred
+    /// over an address on the machine's network, so one port bound to several
+    /// addresses resolves the same way every time.
     static func target(for addresses: [String]) -> String {
         func rank(_ address: String) -> Int {
             switch address {

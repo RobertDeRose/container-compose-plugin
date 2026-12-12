@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import ContainerAPIClient
+import ContainerPersistence
 import ContainerResource
 import ContainerVersion
 import ContainerizationError
@@ -33,8 +34,46 @@ struct MachineConfigurationTests {
     @Test
     func idleShutdownSecondsDecodeFromConfiguration() throws {
         let data = Data(#"{"idle-shutdown-seconds":600}"#.utf8)
-        let configuration = try JSONDecoder().decode(ComposeConfiguration.self, from: data)
+        let configuration = try JSONDecoder().decode(ComposeIdleConfiguration.self, from: data)
         #expect(configuration.idleShutdownSeconds == 600)
+    }
+
+    @Test(arguments: ["cpus = 0", "memory = \"128mb\"", "memory = \"invalid\""])
+    func reuseReadsTheIdlePolicyIndependentlyOfCreationDefaults(setting: String) async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).toml")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try "[plugin.compose]\n\(setting)\nidle-shutdown-seconds = 45\n".write(to: file, atomically: true, encoding: .utf8)
+        let paths = [FilePath(file.path)]
+        let policy: ComposeIdleConfiguration = try await ConfigurationLoader.loadForPlugin(configurationFiles: paths)
+        #expect(policy.idleShutdownSeconds == 45)
+        await #expect(throws: ContainerizationError.self) {
+            let _: ComposeConfiguration = try await ConfigurationLoader.loadForPlugin(configurationFiles: paths)
+        }
+    }
+
+    @Test
+    func onlyCreationValidatesTheImageOverride() throws {
+        let configuration = try MachineConfiguration(
+            id: "compose",
+            image: ImageDescription(
+                reference: ComposeConfiguration.defaultImage,
+                descriptor: .init(mediaType: "application/vnd.oci.image.manifest.v1+json", digest: "sha256:\(String(repeating: "a", count: 64))", size: 1)
+            ),
+            platform: .init(arch: "arm64", os: "linux"),
+            userSetup: .init(username: "test", uid: 501, gid: 20)
+        )
+        let defaults = ComposeConfiguration()
+        let snapshot = MachineSnapshot(
+            configuration: configuration, status: .stopped,
+            bootConfig: try MachineConfig(cpus: defaults.cpus, memory: defaults.memory, homeMount: .rw, virtualization: false, kernelPath: nil)
+        )
+        let record = ComposeMachineOwnership.record(for: snapshot)
+        let plan = ComposeMachineManager.plan
+        #expect(try plan(snapshot, record, "not a reference") == .reuse(record))
+        #expect(try plan(nil, nil, nil) == .create(ComposeConfiguration.defaultImage))
+        #expect(throws: ContainerizationError.self) { try plan(nil, nil, "not a reference") }
+        #expect(throws: ContainerizationError.self) { try plan(snapshot, nil, nil) }
+        #expect(throws: ContainerizationError.self) { try plan(nil, record, nil) }
     }
 
     @Test
@@ -66,7 +105,7 @@ struct MachineConfigurationTests {
     @Test
     func invalidIdleTimeoutIsRejected() {
         #expect(throws: DecodingError.self) {
-            _ = try JSONDecoder().decode(ComposeConfiguration.self, from: Data(#"{"idle-shutdown-seconds":-1}"#.utf8))
+            _ = try JSONDecoder().decode(ComposeIdleConfiguration.self, from: Data(#"{"idle-shutdown-seconds":-1}"#.utf8))
         }
     }
 

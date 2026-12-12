@@ -7,19 +7,22 @@ import Foundation
 import MachineAPIClient
 
 /// Checks immutable configuration before boot, then a random guest marker before mutation.
-/// Creation timestamps are intentionally not used: the baseline daemon reports a
-/// new Date() on creation but the bundle creation date after a daemon restart.
+///
+/// Creation dates are unstable. The daemon reports the current time on creation and
+/// the bundle timestamp after a restart.
 enum ComposeMachineOwnership {
+    static let recoveryURL = "https://github.com/RobertDeRose/container-compose-plugin/blob/main/docs/operations.md#refusals-and-what-they-mean"
     static let marker = "/etc/container/compose-plugin-owner"
 
-    /// Compares the guest marker with the record's token, the check that
-    /// configuration alone cannot make: a replacement machine with matching
-    /// configuration is not this plugin's. Every path that runs processes in
-    /// the machine makes this check. With `establishing`, the marker is
-    /// written first, for a machine this invocation created. `run` executes a
-    /// shell script in the guest and returns its output.
+    /// Verifies the guest marker after boot, even if the machine configuration matches.
     ///
-    /// Throws `.invalidState` on a mismatch; other errors are the script's.
+    /// The port watcher can reuse a successful check for the same boot.
+    ///
+    /// - Parameters:
+    ///   - record: The identity stored on the host.
+    ///   - establishing: Whether to create the marker on a newly provisioned machine.
+    ///   - run: Executes a shell script in the guest and captures its output.
+    /// - Throws: A process error or `.invalidState` if the marker cannot be verified.
     static func verifyGuestToken(
         record: OwnershipRecord,
         establishing: Bool = false,
@@ -43,7 +46,7 @@ enum ComposeMachineOwnership {
         guard result.exitCode == 0,
             result.output.trimmingCharacters(in: .whitespacesAndNewlines) == record.guestToken
         else {
-            throw ContainerizationError(.invalidState, message: "Compose machine guest ownership check failed; refusing adoption or reconfiguration")
+            throw ContainerizationError(.invalidState, message: "Compose machine guest ownership check failed; refusing adoption or reconfiguration. See \(recoveryURL)")
         }
     }
 
@@ -73,7 +76,7 @@ enum ComposeMachineOwnership {
         else {
             throw ContainerizationError(
                 .invalidState,
-                message: "machine 'compose' does not match this plugin's ownership record; refusing adoption or automatic migration"
+                message: "machine 'compose' does not match this plugin's ownership record; refusing adoption or automatic migration. See \(recoveryURL)"
             )
         }
     }

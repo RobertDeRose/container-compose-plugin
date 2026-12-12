@@ -83,6 +83,36 @@ struct ComposeSocketForwarderTests {
         let second = try #require(try await ComposeSocketLock.acquire(path: path, identity: "build-b", waitingUpTo: .seconds(2)))
         #expect(ComposeSocketLock.owner(at: path)?.identity == "build-b")
         second.release()
+        try await waitUntil { ComposeSocketLock.owner(at: path) == nil }
+        #expect(try String(contentsOfFile: path.string, encoding: .utf8).contains("build-b"))
+        #expect(ComposeSocketLock.owner(at: path) == nil)
+    }
+
+    @Test
+    func repeatedStopIgnoresAnUnlockedOrReplacedOwner() async throws {
+        let directory = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(atPath: directory.string) }
+        let endpoint = Self.endpoint(in: directory)
+        try Self.createRunDirectory(for: endpoint)
+        let lock = try #require(try ComposeSocketLock.acquire(path: endpoint.lockPath, identity: "original"))
+        let owner = try #require(ComposeSocketLock.owner(at: endpoint.lockPath))
+        var signals: [Int32] = []
+        func requestStop() {
+            ComposeSocketLauncher.stop(owner: owner, endpoint: endpoint, timeout: .zero) { pid, signal in
+                #expect(pid == owner.pid)
+                signals.append(signal)
+                return 0
+            }
+        }
+        requestStop()
+        #expect(signals == [SIGTERM])
+        lock.release()
+        try await waitUntil { ComposeSocketLock.owner(at: endpoint.lockPath) == nil }
+        requestStop()
+        let replacement = try #require(try ComposeSocketLock.acquire(path: endpoint.lockPath, identity: "replacement"))
+        defer { replacement.release() }
+        requestStop()
+        #expect(signals == [SIGTERM])
     }
 
     @Test
@@ -341,6 +371,97 @@ struct ComposeSocketForwarderTests {
 
     // MARK: Relay termination
 
+    @Test
+    func guestOutputEOFAllowsADelayedExitWithALiveClient() async throws {
+        let (connection, client) = try Self.connectionPair()
+        let input = try closeOnExecPipe()
+        let output = try closeOnExecPipe()
+        defer {
+            close(client)
+            close(input[0])
+        }
+        close(output[1])
+        let process = ScriptedClientProcess()
+        let relay = Task {
+            await ComposeGuestBridge.relay(
+                connection, process: process, input: input[1], output: output[0],
+                disconnectPollInterval: .milliseconds(5), gracePeriod: .seconds(1),
+                log: Logger(label: "test.relay")
+            )
+        }
+        try await waitUntil {
+            var byte: UInt8 = 0
+            return recv(client, &byte, 1, MSG_DONTWAIT) == 0
+        }
+        // Leave the peer connected across several disconnect checks.
+        try await Task.sleep(for: .milliseconds(50))
+        await process.exit()
+        await relay.value
+        #expect(await process.signals.isEmpty)
+    }
+
+    @Test
+    func relayReleasesABlockedInputWriterOnExit() async throws {
+        let (connection, client) = try Self.connectionPair()
+        let input = try closeOnExecPipe()
+        let output = try closeOnExecPipe()
+        defer {
+            close(client)
+            close(input[0])
+        }
+        _ = try ComposeOSFile(fd: input[1]).makeNonBlocking()
+        let buffer = [UInt8](repeating: 1, count: 4096)
+        while write(input[1], buffer, buffer.count) > 0 {}
+        try #require(errno == EAGAIN)
+        try #require(write(client, "x", 1) == 1)
+        let process = ScriptedClientProcess(closingOnExit: output[1])
+        let relay = Task {
+            await ComposeGuestBridge.relay(
+                connection, process: process, input: input[1], output: output[0], log: Logger(label: "test.relay")
+            )
+        }
+        try await waitUntil {
+            var byte: UInt8 = 0
+            return recv(connection, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN
+        }
+        await process.exit()
+        try #require(await ComposeGuestBridge.completes(relay, within: .seconds(2)))
+        // The full pipe must have lost its writer before the guest starts reading.
+        var descriptor = pollfd(fd: input[0], events: Int16(POLLIN), revents: 0)
+        #expect(poll(&descriptor, 1, 0) == 1)
+        #expect(descriptor.revents & Int16(POLLHUP) != 0)
+    }
+
+    @Test(arguments: [nil, SIGTERM] as [Int32?], [true, false])
+    func relayBoundsTheWaitForAnExitReply(exitOn: Int32?, clientDisconnected: Bool) async throws {
+        let (connection, client) = try Self.connectionPair()
+        let input = try closeOnExecPipe()
+        let output = try closeOnExecPipe()
+        defer { close(input[0]) }
+        let process = ScriptedClientProcess(exitOn: exitOn)
+        close(clientDisconnected ? client : output[1])
+        defer { close(clientDisconnected ? output[1] : client) }
+
+        let relay = Task {
+            await ComposeGuestBridge.relay(
+                connection, process: process, input: input[1], output: output[0],
+                disconnectPollInterval: .milliseconds(10), gracePeriod: .milliseconds(100),
+                outputDrainTimeout: .milliseconds(50), log: Logger(label: "test.relay")
+            )
+        }
+        let returned = await ComposeGuestBridge.completes(relay, within: .seconds(2))
+        // Release a withheld wait reply even when the assertion fails.
+        await process.exit()
+        try #require(returned)
+        if clientDisconnected {
+            // A pending guest write must no longer have a reader after drain.
+            var descriptor = pollfd(fd: output[1], events: Int16(POLLOUT), revents: 0)
+            #expect(poll(&descriptor, 1, 0) == 1)
+            #expect(descriptor.revents & Int16(POLLERR | POLLHUP) != 0)
+        }
+        #expect(await process.signals == (exitOn == nil ? [SIGTERM, SIGKILL] : [SIGTERM]))
+    }
+
     /// A guest relay that ignores SIGTERM after its client went away is
     /// killed, so the relay cannot wait on it forever.
     @Test(.timeLimit(.minutes(1)))
@@ -387,7 +508,7 @@ struct ComposeSocketForwarderTests {
             gracePeriod: .milliseconds(50),
             log: Logger(label: "test.relay")
         )
-        // The client's stream ended without waiting for the escalation.
+        // A failed wait must still end the client's stream.
         var byte: UInt8 = 0
         #expect(read(client, &byte, 1) == 0)
         try await waitUntil { await process.signals == [SIGTERM, SIGKILL] }
@@ -421,6 +542,24 @@ struct ComposeSocketForwarderTests {
         tracker.closed()
         #expect(finished.count == 1)
         // A late drain does not finish again.
+        tracker.drain()
+        #expect(finished.count == 1)
+    }
+
+    @Test
+    func drainWaitsForConnectionsAcceptedWhileListenersStop() {
+        let finished = SyncCounter()
+        let tracker = ComposeConnectionTracker(log: Logger(label: "test.tracker")) { finished.incrementSync() }
+        tracker.opened()
+        tracker.whenDraining {
+            tracker.closed()
+            #expect(finished.count == 0)
+            #expect(tracker.opened())
+        }
+        tracker.drain()
+        #expect(!tracker.opened())
+        #expect(finished.count == 0)
+        tracker.closed()
         tracker.drain()
         #expect(finished.count == 1)
     }

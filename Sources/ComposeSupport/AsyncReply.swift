@@ -1,11 +1,22 @@
 // Copyright © 2026 Robert DeRose and the container-compose-plugin contributors.
 // SPDX-License-Identifier: Apache-2.0
 
-/// A cancellable wait for a callback. Cancellation stops waiting, not the remote operation.
-public enum AsyncReply {
-    public struct TimedOut: Error, Sendable {}
+/// Bridges a callback to a cancellable asynchronous wait.
+package enum AsyncReply {
+    /// The registered operation did not reply before the deadline.
+    package struct TimedOut: Error, Sendable {}
 
-    public static func wait<Value: Sendable>(
+    /// Waits for the first reply and ignores later callbacks.
+    ///
+    /// Cancellation and timeout end the local wait. The registered operation
+    /// can still complete after either event.
+    ///
+    /// - Parameters:
+    ///   - timeout: Maximum wait after registration returns, or `nil` for no deadline.
+    ///   - register: Installs the callback synchronously and may invoke it immediately.
+    /// - Returns: The first successful value if the operation succeeds.
+    /// - Throws: The callback error, `CancellationError`, or `TimedOut`.
+    package static func wait<Value: Sendable>(
         timeout: Duration? = nil,
         register: (@escaping @Sendable (Result<Value, any Error>) -> Void) -> Void
     ) async throws -> Value {

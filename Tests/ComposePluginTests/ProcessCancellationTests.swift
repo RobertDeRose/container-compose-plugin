@@ -9,6 +9,12 @@ import Testing
 
 @testable import ContainerCompose
 
+extension ComposeProcessIO {
+    static var withoutStreams: Self {
+        Self(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: nil, inputFlags: nil)
+    }
+}
+
 @Suite("Process cancellation", .serialized)
 struct ProcessCancellationTests {
     @Test
@@ -53,7 +59,7 @@ struct ProcessCancellationTests {
     @Test
     func signalDuringStartupIsForwarded() async throws {
         let process = BlockingStartProcess()
-        let io = try ComposeProcessIO.create(tty: false, interactive: false, detach: true)
+        let io = ComposeProcessIO.withoutStreams
         let task = Task {
             try await io.handleProcess(
                 process: process,

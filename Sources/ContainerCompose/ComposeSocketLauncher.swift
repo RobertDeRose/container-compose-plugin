@@ -55,13 +55,19 @@ enum ComposeSocketLauncher {
         )
     }
 
-    private static func stop(owner: ComposeSocketLock.Owner, endpoint: ComposeSocketEndpoint, timeout: Duration) {
-        guard kill(owner.pid, SIGTERM) == 0 else {
+    /// Requests shutdown only if the previously observed owner still holds the lock.
+    static func stop(
+        owner: ComposeSocketLock.Owner,
+        endpoint: ComposeSocketEndpoint,
+        timeout: Duration,
+        sendSignal: (pid_t, Int32) -> Int32 = Darwin.kill
+    ) {
+        guard ComposeSocketLock.owner(at: endpoint.lockPath) == owner, sendSignal(owner.pid, SIGTERM) == 0 else {
             return
         }
         let deadline = ContinuousClock.now + timeout
         while ContinuousClock.now < deadline {
-            if !endpoint.isAccepting() || (kill(owner.pid, 0) != 0 && errno == ESRCH) {
+            if !endpoint.isAccepting() || (sendSignal(owner.pid, 0) != 0 && errno == ESRCH) {
                 return
             }
             usleep(20_000)

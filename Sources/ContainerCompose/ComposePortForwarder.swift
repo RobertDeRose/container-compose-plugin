@@ -51,17 +51,11 @@ final class ComposePortForwarder: @unchecked Sendable {
         kill $writer 2>/dev/null
         """
 
-    /// Relays stdio to a published port at the guest address it was
-    /// published on. The forwarder ends the relay when the client goes away.
+    /// Relays stdio to a published port at the guest address it was published on.
+    ///
+    /// The forwarder ends the relay when the client goes away.
     static func relayConfiguration(address: String, port: UInt16) -> ProcessConfiguration {
-        ProcessConfiguration(
-            executable: "/bin/bash",
-            arguments: ["-c", relayScript, "relay", address, "\(port)"],
-            environment: ComposeEnvironment.guestDaemonEnvironmentEntries,
-            workingDirectory: "/",
-            terminal: false,
-            user: .id(uid: 0, gid: 0)
-        )
+        ComposeEnvironment.daemonProcess(executable: "/bin/bash", arguments: ["-c", relayScript, "relay", address, "\(port)"])
     }
 
     /// The running machine's published ports, each with the guest address
@@ -104,8 +98,7 @@ final class ComposePortForwarder: @unchecked Sendable {
     private let lock = NSLock()
     private var route: Route?
     private var listeners: [UInt16: ComposePortListener] = [:]
-    /// Ports that cannot be forwarded and were already logged. They are
-    /// retried on every report but logged once.
+    /// Ports awaiting retry after a logged forwarding failure.
     private var unavailable: Set<UInt16> = []
     private var stopped = false
     private var nudged = false
@@ -187,7 +180,7 @@ final class ComposePortForwarder: @unchecked Sendable {
         sleeping?.cancel()
     }
 
-    /// Closes every listener and ends the watcher; open connections continue.
+    /// Closes every listener and ends the watcher while preserving open connections.
     func stop() {
         let (closing, sleeping) = lock.withLock {
             stopped = true
@@ -221,26 +214,22 @@ final class ComposePortForwarder: @unchecked Sendable {
 
     private func update(route newRoute: Route?) async {
         let wanted = newRoute?.ports ?? []
-        let (closing, missing) = lock.withLock {
-            guard !stopped else {
-                return ([ComposePortListener](), [UInt16]())
-            }
+        // Serialize binding and removal with stop() so it cannot miss a
+        // listener between bind and registration or during its final close.
+        // Accept callbacks register with the tracker and read the route
+        // asynchronously, so the accept queue never waits on this lock.
+        let missing = lock.withLock { () -> [UInt16] in
+            guard !stopped else { return [] }
             route = newRoute
             unavailable.formIntersection(wanted)
-            let closing = listeners.filter { !wanted.contains($0.key) }
-            for port in closing.keys {
+            for (port, listener) in listeners where !wanted.contains(port) {
                 listeners[port] = nil
+                listener.close()
+                log.info("Stopped forwarding published port", metadata: ["port": "\(port)"])
             }
-            let missing = wanted.subtracting(listeners.keys).sorted()
-            return (Array(closing.values), missing)
+            return wanted.subtracting(listeners.keys).sorted()
         }
-        for listener in closing {
-            listener.close()
-            log.info("Stopped forwarding published port", metadata: ["port": "\(listener.port)"])
-        }
-        guard !missing.isEmpty else {
-            return
-        }
+        guard !missing.isEmpty else { return }
         let held = await hostPortsInUse()
         for port in missing {
             if held.contains(port) {
@@ -248,19 +237,17 @@ final class ComposePortForwarder: @unchecked Sendable {
                 continue
             }
             do {
-                let listener = try ComposePortListener.bind(port: port) { [weak self] connection in
-                    self?.accepted(connection, port: port)
-                }
-                let added = lock.withLock {
-                    guard !stopped, listeners[port] == nil else { return false }
-                    listeners[port] = listener
-                    return true
-                }
-                if added {
-                    lock.withLock { _ = unavailable.remove(port) }
+                try lock.withLock {
+                    guard !stopped, listeners[port] == nil else { return }
+                    listeners[port] = try ComposePortListener.bind(port: port) { [weak self] connection in
+                        guard let self else {
+                            _ = close(connection)
+                            return
+                        }
+                        self.accepted(connection, port: port)
+                    }
+                    unavailable.remove(port)
                     log.info("Forwarding published port to localhost", metadata: ["port": "\(port)"])
-                } else {
-                    listener.close()
                 }
             } catch {
                 reportUnavailable(port, reason: "\(error)")
@@ -283,11 +270,7 @@ final class ComposePortForwarder: @unchecked Sendable {
     }
 
     private func accepted(_ connection: Int32, port: UInt16) {
-        connections.opened()
-        Task {
-            await forward(connection, port: port)
-            connections.closed()
-        }
+        connections.track(connection) { [self] in await forward($0, port: port) }
     }
 
     private func forward(_ connection: Int32, port: UInt16) async {
@@ -421,7 +404,9 @@ final class ComposePortListener: @unchecked Sendable {
         self.cancelled = cancelled
     }
 
-    /// Binds 127.0.0.1 and, when available, ::1. Fails if 127.0.0.1 is taken.
+    /// Binds IPv4 loopback and, where supported, IPv6 loopback.
+    ///
+    /// A conflict on either address releases the port on both.
     static func bind(port: UInt16, onAccept: @escaping @Sendable (Int32) -> Void) throws -> ComposePortListener {
         var wildcard = false
         let ipv4: Int32
@@ -466,8 +451,9 @@ final class ComposePortListener: @unchecked Sendable {
         return ComposePortListener(port: port, sources: sources, cancelled: cancelled)
     }
 
-    /// Stops listening and returns once the sockets are closed, so the port
-    /// can be bound again immediately. Never call it from the accept queue.
+    /// Stops listening and returns once the sockets are closed, so the port can be bound again immediately.
+    ///
+    /// Never call it from the accept queue.
     func close() {
         let first = lock.withLock {
             defer { closed = true }
@@ -562,7 +548,7 @@ final class ComposePortListener: @unchecked Sendable {
     /// Accepts one pending connection as a blocking descriptor with TCP
     /// keepalive, or returns nil when none is pending.
     static func accept(_ descriptor: Int32) -> Int32? {
-        guard let connection = ComposeSocketListener.accept(descriptor) else {
+        guard let connection = acceptConnection(on: descriptor) else {
             return nil
         }
         let size = socklen_t(MemoryLayout<Int32>.size)
