@@ -241,15 +241,19 @@ struct ComposePipedProcess {
             configuration: configuration,
             stdio: [input.takeReadEnd(), output.takeWriteEnd(), nil]
         )
-        try await start(process, log: log)
-        return Self(process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
+        return try await start(process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: log)
     }
 
-    static func start(_ process: any ClientProcess, log: Logger) async throws {
+    /// Takes ownership of both local pipe ends and hands them to the caller on success.
+    static func start(_ process: any ClientProcess, input: Int32, output: Int32, log: Logger) async throws -> Self {
         do {
             try await process.start()
+            return Self(process: process, input: input, output: output)
         } catch {
-            // Lost acknowledgement can leave a running process behind.
+            // A lost reply can leave the guest running. Deliver EOF to the
+            // watcher even if neither signal request reaches the runtime.
+            _ = close(input)
+            _ = close(output)
             let termination = ProcessCancellationController(process: process, log: log)
             termination.cancel()
             await termination.waitForCompletion()
@@ -260,8 +264,7 @@ struct ComposePipedProcess {
 
 /// Owns a close-on-exec pipe until both ends have been handed off.
 ///
-/// A single startup task takes the guest end first, then the local end once
-/// startup succeeds. Deinitialization closes any end still held on failure.
+/// Deinitialization closes any end still held if setup fails.
 final class ComposeRelayPipe {
     private var readEnd: Int32
     private var writeEnd: Int32

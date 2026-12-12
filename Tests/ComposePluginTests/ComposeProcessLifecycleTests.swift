@@ -16,12 +16,34 @@ import XPC
 @Suite("Compose process lifecycle")
 struct ComposeProcessLifecycleTests {
     @Test
-    func lostStartupReplyStillTerminatesTheGuest() async {
-        let process = ScriptedClientProcess(startFails: true)
-        await #expect(throws: ContainerizationError.self) {
-            try await ComposePipedProcess.start(process, log: Logger(label: "test.start"))
+    func lostStartupReplyClosesPipesBeforeTerminatingTheGuest() async throws {
+        let input = try ComposeRelayPipe()
+        let output = try ComposeRelayPipe()
+        let guestInput = input.takeReadEnd()
+        let guestOutput = output.takeWriteEnd()
+        let process = MockClientProcess(startFails: true) {
+            #expect(Self.pipePeerClosed(guestInput, events: POLLIN))
+            #expect(Self.pipePeerClosed(guestOutput, events: POLLOUT))
         }
-        #expect(await process.signals == [SIGTERM, SIGKILL])
+        await #expect(throws: ContainerizationError.self) {
+            try await ComposePipedProcess.start(process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: Logger(label: "test.start"))
+        }
+        #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
+    }
+
+    @Test
+    func successfulStartupHandsOffBothPipes() async throws {
+        let input = try ComposeRelayPipe()
+        let output = try ComposeRelayPipe()
+        let guestInput = input.takeReadEnd()
+        let guestOutput = output.takeWriteEnd()
+        let guest = try await ComposePipedProcess.start(MockClientProcess(), input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: Logger(label: "test.start"))
+        defer {
+            close(guest.input)
+            close(guest.output)
+        }
+        #expect(!Self.pipePeerClosed(guestInput, events: POLLIN))
+        #expect(!Self.pipePeerClosed(guestOutput, events: POLLOUT))
     }
 
     @Test(arguments: [true, false])
@@ -208,14 +230,18 @@ struct ComposeProcessLifecycleTests {
 
 private actor MockClientProcess: ClientProcess {
     nonisolated let id = "mock"
+    private let startFails: Bool
     private let onKill: @Sendable () -> Void
     private var signals = [Int32]()
 
-    init(onKill: @escaping @Sendable () -> Void = {}) {
+    init(startFails: Bool = false, onKill: @escaping @Sendable () -> Void = {}) {
+        self.startFails = startFails
         self.onKill = onKill
     }
 
-    func start() async throws {}
+    func start() async throws {
+        if startFails { throw ContainerizationError(.interrupted, message: "missing start reply") }
+    }
 
     func resize(_ size: Terminal.Size) async throws {}
 

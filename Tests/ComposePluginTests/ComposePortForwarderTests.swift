@@ -591,23 +591,19 @@ actor ScriptedClientProcess: ClientProcess {
     nonisolated let id = "scripted"
     private let exitOn: Int32?
     private let closingOnExit: Int32?
-    private let startFails: Bool
     private let waitFails: Bool
     private(set) var signals: [Int32] = []
     private var exited = false
     private var descriptorClosed = false
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
-    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, startFails: Bool = false, waitFails: Bool = false) {
+    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, waitFails: Bool = false) {
         self.exitOn = exitOn
         self.closingOnExit = closingOnExit
-        self.startFails = startFails
         self.waitFails = waitFails
     }
 
-    func start() async throws {
-        if startFails { throw ContainerizationError(.interrupted, message: "missing start reply") }
-    }
+    func start() async throws {}
     func resize(_ size: Terminal.Size) async throws {}
 
     func kill(_ signal: Int32) async throws {

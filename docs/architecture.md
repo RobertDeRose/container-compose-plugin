@@ -152,10 +152,10 @@ The caller chooses the process lifetime.
   streams remain open. On failure or cancellation the runner closes the
   readers and requests SIGKILL once without waiting for delivery.
 - **Relays and the port watcher** share `ComposePipedProcess`. Each gets a
-  fresh client and two pipes. A failed start, including a reply timeout, triggers
-  the same bounded termination as a forwarded command. After startup the
-  bridge owns each relay. The watcher uses a dedicated stdin pipe to signal
-  shutdown by EOF even when its SIGKILL request fails.
+  fresh client and two pipes. If startup fails or its reply times out, the
+  plugin closes both local pipe ends before attempting bounded termination.
+  This lets the watcher exit on stdin EOF even if signal delivery stalls.
+  After successful startup the bridge owns each relay.
 
 If a host service stops responding entirely, the plugin can stop waiting but
 cannot prove the guest process is gone. Inspect or stop the machine after
