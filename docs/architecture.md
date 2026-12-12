@@ -31,7 +31,7 @@ service, and never deletes a machine.
 | `Sources/ContainerCompose/Compatibility` | The guest process client built on the host's process routes. |
 | `Sources/ComposeSupport` | Portable code with no Apple dependencies: `OwnershipRecord` and `AsyncReply`. Builds and tests on Linux. |
 | `machine-image` | The guest `Containerfile`, the idle-shutdown script, and its systemd unit. |
-| `scripts` | Staging, installation, packaging, and the installer's test. |
+| `scripts` | Staging, installation, packaging, releases and [shell tests](testing.md#shell-tests). |
 | `Tests` | `ComposePluginTests` (macOS) and `ComposeSupportTests` (portable). |
 
 ## A command, start to finish
@@ -75,9 +75,10 @@ do not take part in it.
 On first use the plugin creates a machine named `compose` from the guest
 image pinned by digest in `ComposeConfiguration.defaultImage`, which the
 host pulls from GHCR. CPU and memory come from `[plugin.compose]` in the
-host's configuration files, read through the host's own loader. Once the
-machine exists its native settings are authoritative; the plugin never
-reapplies defaults, and `container machine set` is the way to change them.
+host's [TOML configuration](../README.md#configuration). Each preparation
+reads the idle policy. Only when both the machine and its ownership record
+are absent does the plugin validate CPU, memory and image settings and load
+the system creation defaults. Use `container machine set` for later changes.
 
 Boot goes through the existing machine API. One-time user initialization
 runs only for a machine this invocation created. The readiness probe runs in
@@ -130,23 +131,31 @@ daemon state afterwards.
 
 ## Running programs in the guest
 
-`ComposeProcessClient` and `ComposeProcessIO` use the host's existing process
-routes: create, start, wait, kill, and resize, with the host's own message
-keys. They add no RPC protocol and need no patched host. Three behaviors are
-implemented locally because the upstream client lacks them:
+`ComposeProcessClient` uses the host's create, start, wait, kill and resize
+routes. It transfers each guest handle to XPC and closes the local originals,
+including on partial failure. `AsyncReply` ignores late replies. Cancelling
+a wait ends the local request without undoing the remote operation.
 
-- File handles transferred over XPC are closed through their owner rather
-  than by raw descriptor, so a descriptor is never closed twice or closed
-  while still in flight.
-- Waits for XPC replies are cancellable with a timeout (`AsyncReply`). Late
-  replies are ignored. Cancelling a local wait stops waiting; it does not
-  undo the remote operation.
-- Signal handlers are registered and removed per process, and a cancelled
-  guest process, or one whose start or wait failed, is terminated by
-  `ProcessCancellationController`: SIGTERM, a two-second grace period, then
-  SIGKILL unless exit was confirmed. Each kill request has a five-second
-  reply deadline. Only a successful wait proves exit; cancelling the local
-  wait does not. Delivery failures are logged, not retried forever.
+The caller chooses the process lifetime.
+
+- **Forwarded commands** have no execution deadline. `ComposeProcessIO`
+  forwards signals and drains output after exit. Cancellation or a failed
+  start or wait triggers `ProcessCancellationController`. The caller waits
+  for SIGTERM, a two-second grace period and SIGKILL unless exit is confirmed.
+  Each signal request has a five-second reply deadline. Only a successful
+  process wait confirms exit.
+- **Captured diagnostics** allow 1 MiB per output stream. Process creation
+  has its own 60-second XPC deadline. The capture timer then covers startup,
+  exit and draining both streams. It defaults to five seconds. Each Docker
+  readiness probe gets 500 ms, shell scripts default to ten seconds and user
+  initialization gets 120 seconds. A failed wait ends capture even if the
+  streams remain open. On failure or cancellation the runner closes the
+  readers and requests SIGKILL once without waiting for delivery.
+- **Relays and the port watcher** share `ComposePipedProcess`. Each gets a
+  fresh client and two pipes. A failed start, including a reply timeout, triggers
+  the same bounded termination as a forwarded command. After startup the
+  bridge owns each relay. The watcher uses a dedicated stdin pipe to signal
+  shutdown by EOF even when its SIGKILL request fails.
 
 If a host service stops responding entirely, the plugin can stop waiting but
 cannot prove the guest process is gone. Inspect or stop the machine after
@@ -162,20 +171,23 @@ drain-and-exit sequence.
 
 ### Launch and replacement
 
-`ComposeSocketLauncher` connects to `~/.local/run/docker.socket`. If nothing
-answers, or the owner recorded in `docker.socket.lock` is a different plugin
-build, it spawns `compose --serve-socket` in a new session and waits for the
-socket to accept. It never contacts the API server, which keeps
-`--socket-path` cheap enough for a shell profile. The forwarder holds an
-exclusive `flock` on the lock file, so concurrent shells start exactly one
-instance, and only the lock holder removes a stale socket. It refuses to
-replace a regular file or a socket something else is listening on.
+Host discovery contacts the API server. `ComposeSocketLauncher` then probes
+`~/.local/run/docker.socket`. It starts `compose --serve-socket` if needed,
+replacing a different build only when the lock identifies its owner. A
+listener without a recognized owner is left alone. The forwarder holds an
+exclusive `flock` and removes only stale sockets. The background watcher
+checks machine state without booting a stopped guest.
 
-On SIGTERM the forwarder removes its socket, closes its port listeners, and
-releases the lock, so a replacement can take over every endpoint at once. It
-then exits when its open connections finish; a second signal stops it
-immediately. This is how upgrades take effect without cutting off a running
-`logs -f`.
+`--socket-path` prints the endpoint even when startup fails and returns a
+nonzero status in that case. Plugin help, version, completion and installation
+queries bypass the launcher. A forwarded command logs a launcher failure and
+continues.
+
+On SIGTERM the service stops accepting on both forwarders and releases the
+lock. Accepted connections register synchronously before their callbacks
+return. Only once both accept queues have stopped can a zero count trigger
+exit. Existing streams can finish while a replacement starts. A second
+signal forces immediate exit.
 
 ### Docker socket
 
@@ -199,17 +211,22 @@ probe and never boots the machine. The first real connection, or a retry
 after process creation fails because the machine stopped, runs the normal
 initialization path once for all waiting connections.
 
-A client that closes both directions is detected with a zero-length `send`,
-which fails with `EPIPE` only after a full close. The forwarder checks every
-second and then ends the guest relay, which would otherwise stay open on a
-quiet stream such as `events`. Ending a relay uses the same bounded SIGTERM
-then SIGKILL escalation as a cancelled Compose command.
+The bridge polls for disconnects on quiet streams such as `events`.
+A lost client, failed response or failed process wait starts bounded
+termination. A guest that closes stdin may still send a response. When
+guest output ends first, the bridge stops probing before closing the socket's
+write side. It allows two seconds for the exit reply before starting termination.
+
+After exit or escalation, the bridge allows up to three seconds for output
+to drain. Both copy workers use nonblocking I/O and poll a shared wake pipe.
+Closing the pipe wakes either worker even when guest stdin is full or a guest
+writer remains open. The bridge joins both workers before releasing the socket.
 
 ### Published ports
 
-The same process mirrors TCP ports published in the machine onto
-`127.0.0.1` and `::1`, so `localhost:8080` works as it does with Docker
-Desktop.
+The forwarder mirrors published TCP ports onto macOS loopback. Guest
+loopback publishes work through the relay. Direct machine-IP access requires
+a publish on that interface or a wildcard address.
 
 Discovery (`ComposeGuestPortSource`) runs one long-lived watcher process in
 the guest per machine boot. It reads the `-host-ip` and `-host-port` of each
@@ -231,9 +248,10 @@ killing it, so the watcher ends on EOF even if the kill cannot be delivered.
 
 Binding rules:
 
-- Each port is bound on both loopback addresses or neither. When an
-  unprivileged bind below 1024 is refused, the forwarder binds the wildcard
-  address and closes connections from non-loopback peers.
+- The listener binds `127.0.0.1` and tries `::1`. It keeps IPv4 alone when
+  IPv6 is unavailable. A conflict on either address skips the entire port.
+  When a loopback bind below 1024 is refused, it binds the wildcard address
+  and closes connections from non-loopback peers.
 - Listeners use `SO_REUSEADDR` so a restarted forwarder can rebind ports with
   connections still in TIME_WAIT. On macOS that option also lets a
   loopback bind overlap another socket's wildcard bind, silently splitting
@@ -279,11 +297,11 @@ deadline, and a final recheck narrows but does not eliminate the window for
 a client arriving at the shutdown boundary.
 
 The timeout lives in `/etc/container/compose-idle-shutdown.env` in the
-guest. The image ships it as `0`, disabled. Each Compose invocation writes
-the configured value from `[plugin.compose]` after verifying ownership, so a
-changed setting takes effect on the next command. The watcher knows nothing
-about Apple's separate native builder and does not measure utilization: a
-running but idle application container keeps the machine up.
+guest. The image ships with the policy disabled (`0`). After the
+[host configuration is refreshed](../README.md#configuration), a forwarded
+command checks ownership, updates a changed timeout and restarts the watcher.
+A failed restart restores the previous file so a later invocation can retry.
+Any running application container counts as activity.
 
 ## Guest image
 
@@ -293,15 +311,14 @@ relays. It enables `docker.service` and the idle-shutdown service, masks
 units that need host-only devices or login sessions, and moves the daemon
 socket to `/etc/docker/docker.sock` with a symlink at the usual path. It
 declares no `VOLUME` for `/var/lib/docker`: the machine's root filesystem is
-persistent across stop and boot, so Docker's data lives there directly and
-survives everything except machine deletion.
+persistent across stop and boot. Docker commands can still remove resources.
 
-The `Machine image` workflow builds the image for `linux/arm64` and publishes
-it to GHCR, tagged `sha-<commit>` always, `edge` from `main`, and the version
-from `v*` tags. The run summary prints the digest; the plugin's default pin
-must be updated to it, and `CONTAINER_COMPOSE_MACHINE_IMAGE` overrides the
-pin for machines not yet created. Replacing the image never changes an
-existing machine.
+The `Machine image` workflow builds `linux/arm64` images on branch runs and
+publishes them to GHCR with a `sha-` tag using the first 12 commit characters.
+The default branch also publishes `edge`. Use the digest from the run summary
+to update the plugin pin. A `v*` release applies the version and `latest` to
+the pinned digest without building an image or creating a new commit tag.
+`CONTAINER_COMPOSE_MACHINE_IMAGE` overrides the pin only for creation.
 
 ## Deliberate boundaries
 
@@ -315,7 +332,7 @@ The plugin stays a client of an unmodified host. It does not:
   `machine` DNS domain covers `compose.machine`;
 - monitor or stop Apple's native builder;
 - reuse the host's Docker configuration, credential helpers, or SSH agent;
-- forward UDP, or forward anything onto non-loopback interfaces.
+- forward UDP or relay connections from non-loopback peers.
 
 ## Upstream interfaces
 

@@ -54,7 +54,7 @@ Commits follow [Conventional Commits](https://www.conventionalcommits.org/):
 ```
 
 - `type` is one of `feat`, `fix`, `test`, `docs`, `build`, `ci`, `refactor`,
-  or `chore`.
+  `perf`, `revert`, `style`, or `chore`.
 - `scope` names the area touched, such as `compose`, `socket`, `help`, or
   `image`. Omit it when the change is repository-wide.
 - The summary is imperative, lower case, and has no trailing period. Keep it
@@ -90,8 +90,9 @@ bug fix includes a regression test that fails without the fix.
 - `Tests/ComposeSupportTests` covers the portable pieces and runs on Linux as
   well: ownership records, reply waits, and the real idle-shutdown script
   exercised with fake `docker`, `date`, and `systemctl` commands.
-- `scripts/test-install.sh` exercises the installer against staged fixtures.
-  Extend it when the installer's behavior changes.
+- Extend the appropriate [shell fixture](docs/testing.md#shell-tests) when
+  changing installation, wrappers or release behavior. Install `socat` on
+  `PATH` for macOS relay coverage.
 
 Tests must be deterministic. Drive concurrency and timing through injected
 fixtures and short, bounded waits rather than long wall-clock delays, as the
@@ -112,9 +113,19 @@ pull request description.
 - `make lint` must pass. Formatting follows the repository's `.swift-format`
   configuration: four-space indentation and a 180-column limit. Run
   `swift format --in-place --recursive Sources Tests` to apply it.
-- Avoid force unwraps, force tries, and implicitly unwrapped optionals. Where a
-  literal is known to parse, say so in a comment, as the configuration code
-  does.
+- Avoid force unwraps, force tries and implicitly unwrapped optionals.
+- Follow [Google's Swift documentation style](https://google.github.io/swift/#documentation-comments)
+  for public APIs and non-obvious package contracts. Start a `///` comment
+  with a one-sentence summary ending in a period. Separate details with a
+  blank `///` line. Use `- Parameter name:` for one argument or a nested list
+  under `- Parameters:` for several. Follow with `- Returns:` and `- Throws:`
+  where useful. Explain ownership, side effects and meaningful errors. Skip
+  details already clear from the declaration. Strict lint checks missing
+  comments on `public` declarations. Review changed `package` contracts by
+  hand, including who owns resources and how cancellation affects callers.
+- When changing the Compose package pin in `machine-image/Containerfile`,
+  compare the guest CLI help with `ComposeCompletionProvider`. Update its
+  static suggestions, then check all three shells and the documented examples.
 - Prefer early exits, one declaration per line, and explanatory comments that
   state why a non-obvious choice was made. Comments that describe runtime
   behavior of the host or Docker are especially valuable because the code

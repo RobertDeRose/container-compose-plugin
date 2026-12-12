@@ -95,26 +95,26 @@
 
 <section id="features" class="section">
   <div class="wrap">
-    <h2>Everything Compose does, on the runtime Apple ships.</h2>
+    <h2>Docker Compose on Apple’s container runtime.</h2>
     <p class="intro">The plugin doesn’t reimplement or translate Compose. It runs the real <code>docker compose</code> in a Linux machine managed by <code>container</code>, and handles the parts that make it feel local.</p>
 
     <div class="leads">
       <article class="lead">
-        <h3>Your Compose files work as they are</h3>
-        <p>Every subcommand, flag, profile, and file format works, because it is Docker Compose. No conversion step, no unsupported keys.</p>
+        <h3>Run Compose files directly</h3>
+        <p>The guest’s Docker Compose version determines which flags and file formats work. Keep projects under your home folder and put plugin options before the subcommand.</p>
         <pre><code>compose up -d
 compose logs -f api
 compose exec db psql</code></pre>
       </article>
       <article class="lead">
         <h3>Published ports on localhost</h3>
-        <p>TCP ports your services publish appear on <code>127.0.0.1</code> and <code>::1</code> within seconds, the way Docker Desktop does it. Loopback only, never your LAN.</p>
+        <p>The forwarder mirrors published TCP ports to <code>127.0.0.1</code> and, where supported, <code>::1</code>. A conflict on either address skips the port.</p>
         <pre><code>ports:
   - "8080:80"   # open localhost:8080</code></pre>
       </article>
       <article class="lead">
         <h3>A Docker socket for your other tools</h3>
-        <p>Point the <code>docker</code> CLI, your IDE, or Testcontainers at the Docker Engine inside the machine. Fast enough to run in every new shell, and it doesn’t boot the machine until a tool connects.</p>
+        <p>Point the <code>docker</code> CLI, your IDE, or Testcontainers at the Docker Engine inside the machine. Looking up the socket leaves a stopped machine asleep. The first Docker request wakes it.</p>
         <pre><code>export DOCKER_HOST=<wbr><span class="nowrap">"$(compose --socket-path)"</span></code></pre>
       </article>
     </div>
@@ -122,7 +122,7 @@ compose exec db psql</code></pre>
     <dl class="more">
       <div>
         <dt>One machine for every project</dt>
-        <dd>All projects share a machine named <code>compose</code>. Images, volumes, networks, and build cache survive <code>compose down</code> and restarts.</dd>
+        <dd>All projects share a machine named <code>compose</code>. Its disk survives restarts. By default <code>compose down</code> removes project containers and networks and keeps named volumes.</dd>
       </div>
       <div>
         <dt>Your home folder at the same path</dt>
@@ -154,7 +154,7 @@ compose exec db psql</code></pre>
   <div class="wrap how-grid">
     <div>
       <h2>How a command runs</h2>
-      <p class="intro">A thin client over the public APIs of <code>container</code>. Your first command creates the machine; every later one reuses it.</p>
+      <p class="intro">A thin client over the public APIs of <code>container</code>. The first forwarded command creates the machine. Later commands reuse it.</p>
       <ol class="steps">
         <li><code>compose</code> makes sure the plugin is registered with your current <code>container</code>, then hands off to <code>container compose</code>.</li>
         <li><code>container</code> finds the plugin and passes it your arguments.</li>
@@ -348,7 +348,7 @@ make install</code></pre>
       <h3>Then, from any project in your home folder</h3>
       <pre class="block"><button type="button" class="copy">Copy</button><code>cd ~/projects/my-app
 compose up -d</code></pre>
-      <p>The first run pulls the machine image and boots the machine, so it takes longer. After that, commands start in the already-running machine.</p>
+      <p>The first run pulls the machine image and boots the machine, so it takes longer. Later commands reuse the machine, booting it again if it has stopped.</p>
     </div>
 
     <details class="limits">
@@ -358,7 +358,7 @@ compose up -d</code></pre>
         <li>All projects share one machine, so give projects distinct names if they would collide.</li>
         <li>UDP ports aren’t forwarded to <code>localhost</code>.</li>
         <li>A port another Mac app already uses isn’t forwarded, so <code>localhost</code> reaches that app instead. AirPlay Receiver holds 5000 and 7000; pick other ports or turn it off.</li>
-        <li>Forwarding finds published ports through Docker’s userland proxy, which is on by default. If you disable it, reach services through the machine’s address instead.</li>
+        <li>Forwarding finds published ports through Docker’s userland proxy, which is on by default. The machine IP works only for services published on that interface or all interfaces. Guest loopback publishes need the forwarder.</li>
         <li>Your host Docker credentials and SSH agent aren’t reused inside the machine.</li>
         <li>Deleting the machine with <code>container machine delete</code> removes all Docker data, including volumes.</li>
       </ul>
@@ -424,7 +424,7 @@ volumes:
     environment:
       DOCKGE_STACKS_DIR: ${HOME}/dockge/stacks
     restart: unless-stopped</code></pre>
-        <p>Run <code>compose up -d</code> in <code>~/dockge</code>, open <a href="http://localhost:5001">localhost:5001</a>, and create your admin account. Dockge is reachable only from this Mac, so if you’d rather not sign in, turn it off under Settings → Security → Disable Auth. For everything else, see <a href="https://github.com/louislam/dockge">Dockge’s README</a>.</p>
+        <p>Run <code>compose up -d</code> in <code>~/dockge</code>, open <a href="http://localhost:5001">localhost:5001</a>, and create your admin account. This example also publishes the dashboard on the machine’s network interfaces. For everything else, see <a href="https://github.com/louislam/dockge">Dockge’s README</a>.</p>
       </div>
 
       <div class="panel" role="tabpanel" id="p-other" aria-labelledby="t-other" tabindex="0">
@@ -432,7 +432,7 @@ volumes:
         <p>Anything that speaks the Docker API can manage your Compose projects, through the Docker socket the plugin provides.</p>
         <p><strong>Apps on your Mac</strong>, such as the <code>docker</code> CLI, lazydocker, VS Code’s Container Tools, JetBrains IDEs, and Testcontainers, connect through <code>DOCKER_HOST</code>. Add this to your shell profile:</p>
         <pre class="block"><button type="button" class="copy">Copy</button><code>export DOCKER_HOST="$(compose --socket-path)"</code></pre>
-        <p>For an app that has its own Docker connection setting, paste the address <code>compose --socket-path</code> prints. The socket listens once any <code>compose</code> command has run since you logged in, and your shell profile takes care of that.</p>
+        <p>For an app that has its own Docker connection setting, paste the address <code>compose --socket-path</code> prints. Check that the command succeeds. A launch failure can still print the address. Forwarded commands and <code>--socket-path</code> start the forwarder. Help, version, completion and installation queries skip it.</p>
         <p><strong>Web dashboards</strong>, such as Portainer or the log viewer Dozzle, run like Arcane and Dockge above: mount <code>/var/run/docker.sock</code> in their <code>compose.yaml</code> and publish their port.</p>
       </div>
     </div>

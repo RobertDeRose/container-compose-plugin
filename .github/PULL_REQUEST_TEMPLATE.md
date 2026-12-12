@@ -10,13 +10,14 @@
 
 ## Testing
 
-<!-- What you ran: make test, make lint, and any host checklist items from docs/testing.md. -->
+<!-- List make test, make lint, mise run check and any host checks from docs/testing.md. -->
 
 ## Checklist
 
 - [ ] This pull request addresses a single issue or feature.
 - [ ] Commits follow Conventional Commits (`type(scope): summary`).
 - [ ] Tests cover the change, and bug fixes include a regression test.
-- [ ] `make test` and `make lint` pass locally.
+- [ ] `make test`, `make lint` and `mise run check` pass locally.
 - [ ] Documentation is updated and contains only durable information.
+- [ ] Changed `package` contracts have been reviewed for clear, concise Swift documentation.
 - [ ] Guest image changes include an updated pinned digest.
