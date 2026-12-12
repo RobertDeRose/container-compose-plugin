@@ -5,6 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
+# Isolate fixture commits and the publisher from personal signing settings.
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git init -q --bare -b main "$root/tap.git"
 seed="$root/seed"
 git clone -q "file://$root/tap.git" "$seed" 2>/dev/null

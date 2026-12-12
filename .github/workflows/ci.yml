@@ -37,6 +37,9 @@ jobs:
           restore-keys: |
             build-${{ runner.os }}-${{ steps.toolchain.outputs.hash }}-${{ hashFiles('Package.swift', 'Package.resolved') }}-
             build-${{ runner.os }}-${{ steps.toolchain.outputs.hash }}-
+      - name: Install relay test dependency
+        if: runner.os == 'macOS'
+        run: command -v socat >/dev/null || brew install socat
       - name: Unit tests
         run: make test
       - name: Build and stage macOS plugin
