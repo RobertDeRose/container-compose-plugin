@@ -9,9 +9,9 @@ enum ComposeCompletionShell: String, CaseIterable, ExpressibleByArgument, Sendab
     case fish
 }
 
-/// Provides a small, host-independent completion surface. The command and
-/// option lists are deliberately static; they must be regenerated when the
-/// pinned Docker Compose CLI changes.
+/// Provides static shell completions without starting the guest.
+///
+/// Refresh the suggestions when updating the pinned Compose CLI.
 enum ComposeCompletionProvider {
     static func script(for shell: ComposeCompletionShell) -> String {
         switch shell {
@@ -24,13 +24,14 @@ enum ComposeCompletionProvider {
         }
     }
 
-    static let commands = "config convert cp create down events images kill logs ls pause port ps pull push restart rm run start stop top unpause up version watch"
+    static let commands =
+        "alpha attach bridge build commit config convert cp create down events exec export images kill logs ls pause port ps publish pull push restart rm run scale start stats stop top unpause up version volumes wait watch"
     static let composeOptions =
-        "--all-resources --ansi --compatibility --dry-run --env-file --file --parallel --profile --progress --project-directory --project-name --quiet-pull --verbose"
+        "--all-resources --ansi --compatibility --dry-run --env-file --file --parallel --profile --progress --project-directory --project-name"
     static let pluginOptions = "--install-path --socket-path --completions"
 
     private static let bash = """
-        # container compose completion (generated for the pinned Docker Compose CLI)
+        # container compose completion (static suggestions for the guest CLI)
         if [[ "${_container_compose_installed:-0}" != 1 ]]; then
             _container_compose_previous_spec="$(complete -p container 2>/dev/null)" || true
             _container_compose_previous_completion=""
@@ -61,7 +62,7 @@ enum ComposeCompletionProvider {
         """
 
     private static let zsh = """
-        # container compose completion (generated for the pinned Docker Compose CLI)
+        # container compose completion (static suggestions for the guest CLI)
         if (( ! ${+_container_compose_previous_completion} )); then
             typeset -g _container_compose_previous_completion="${_comps[container]-}"
         fi
@@ -83,7 +84,7 @@ enum ComposeCompletionProvider {
         """
 
     private static let fish = """
-        # container compose completion (generated for the pinned Docker Compose CLI)
+        # container compose completion (static suggestions for the guest CLI)
         complete -c container -n 'test (count (commandline -opc)) -eq 2; and test (commandline -opc)[2] = compose' -a '\(pluginOptions) \(composeOptions) \(commands)'
         complete -c container -n 'test (count (commandline -opc)) -gt 2; and test (commandline -opc)[2] = compose' -a '\(composeOptions) \(commands)'
         """

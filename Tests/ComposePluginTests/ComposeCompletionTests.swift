@@ -24,10 +24,24 @@ struct ComposeCompletionTests {
         #expect(process.waitForExit() == 0)
     }
 
+    @Test(arguments: ["exec", "build", "attach", "wait", "stats"])
+    func bashCompletesComposeCommands(command: String) throws {
+        let probe = """
+            \(ComposeCompletionProvider.script(for: .bash))
+            COMP_WORDS=(container compose \(command.prefix(2)))
+            COMP_CWORD=2
+            _container_compose_complete
+            [[ " ${COMPREPLY[*]} " == *" \(command) "* ]]
+            """
+        let process = try IsolatedChild.spawn("/bin/bash", ["-c", probe])
+        #expect(process.waitForExit() == 0)
+    }
+
     @Test(arguments: ComposeCompletionShell.allCases)
     func pluginOptionsAreOnlyOfferedBeforeAComposeSubcommand(shell: ComposeCompletionShell) {
         let script = ComposeCompletionProvider.script(for: shell)
 
+        #expect(script.contains(ComposeCompletionProvider.commands))
         #expect(ComposeCompletionProvider.pluginOptions.contains("--install-path"))
         #expect(ComposeCompletionProvider.pluginOptions.contains("--completions"))
         #expect(ComposeCompletionProvider.pluginOptions.contains("--socket-path"))
