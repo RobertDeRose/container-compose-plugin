@@ -17,7 +17,7 @@ struct ComposeSocketForwarderTests {
     /// Unix socket paths are limited to 104 bytes, so avoid the long
     /// per-user temporary directory.
     private static func makeDirectory() throws -> FilePath {
-        let template = strdup("/tmp/ccs-XXXXXX")!
+        let template = try #require(strdup("/tmp/ccs-XXXXXX"))
         defer { free(template) }
         guard mkdtemp(template) != nil else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
