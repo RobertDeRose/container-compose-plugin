@@ -133,7 +133,9 @@ struct ComposeProcessLifecycleTests {
         let process = MockClientProcess {
             try? stderr.fileHandleForWriting.close()
         }
-        stdout.fileHandleForWriting.write(Data(repeating: 1, count: 1_025))
+        // Keep the initial write small enough to fit before the reader starts.
+        let limit = 256
+        stdout.fileHandleForWriting.write(Data(repeating: 1, count: limit + 1))
         try stdout.fileHandleForWriting.close()
         defer { try? stderr.fileHandleForWriting.close() }
         let clock = ContinuousClock()
@@ -145,7 +147,7 @@ struct ComposeProcessLifecycleTests {
                 stdout: stdout,
                 stderr: stderr,
                 timeout: .seconds(5),
-                maxOutputBytes: 1_024
+                maxOutputBytes: limit
             )
         }
         #expect(clock.now - start < .seconds(1))
@@ -155,8 +157,8 @@ struct ComposeProcessLifecycleTests {
         #expect(await process.recordedSignals() == [SIGKILL])
     }
 
-    @Test
-    func failedWaitIsReportedWhileBothWritersRemainOpen() async throws {
+    @Test(arguments: [true, false])
+    func captureEndsWithBothWritersOpen(waitFails: Bool) async throws {
         let stdout = Pipe()
         let stderr = Pipe()
         defer {
@@ -165,13 +167,15 @@ struct ComposeProcessLifecycleTests {
         }
         do {
             _ = try await ComposeProcessRunner.capture(
-                process: ScriptedClientProcess(waitFails: true), stdout: stdout, stderr: stderr,
-                timeout: .seconds(2), maxOutputBytes: 1_024
+                process: ScriptedClientProcess(waitFails: waitFails), stdout: stdout, stderr: stderr,
+                timeout: waitFails ? .seconds(2) : .milliseconds(100), maxOutputBytes: 1_024
             )
-            Issue.record("Capture ignored a failed wait")
+            Issue.record("Capture completed while both writers were open")
         } catch let error as ContainerizationError {
-            #expect(error.isCode(.interrupted))
+            #expect(error.isCode(waitFails ? .interrupted : .timeout))
         }
+        #expect(Self.pipePeerClosed(stdout.fileHandleForWriting, events: POLLOUT))
+        #expect(Self.pipePeerClosed(stderr.fileHandleForWriting, events: POLLOUT))
     }
 
     @Test
@@ -194,14 +198,15 @@ struct ComposeProcessLifecycleTests {
     @Test
     func capturedOutputAcceptsTheLimit() throws {
         let pipe = Pipe()
-        pipe.fileHandleForWriting.write(Data(repeating: 1, count: 1_024))
+        let limit = 256
+        pipe.fileHandleForWriting.write(Data(repeating: 1, count: limit))
         try pipe.fileHandleForWriting.close()
 
         let output = try ComposeProcessRunner.readAll(
             from: pipe.fileHandleForReading,
-            maxBytes: 1_024
+            maxBytes: limit
         )
-        #expect(output.count == 1_024)
+        #expect(output.count == limit)
     }
 
     @Test(.timeLimit(.minutes(1)))

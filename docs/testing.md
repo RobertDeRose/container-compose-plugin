@@ -34,6 +34,13 @@ executable and the Apple client libraries require macOS. On macOS put
 `socat` on `PATH` before testing. Two relay tests run the real shell bridge
 and skip if `socat` is missing. The macOS CI job installs it.
 
+To check that a failed wait or timeout ends capture with both output
+writers still open, run the macOS regression with one Swift worker.
+
+```bash
+LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 swift test --filter captureEndsWithBothWritersOpen
+```
+
 ## What the targets cover
 
 `Tests/ComposePluginTests` (macOS):

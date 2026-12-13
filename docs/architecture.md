@@ -148,9 +148,11 @@ The caller chooses the process lifetime.
   has its own 60-second XPC deadline. The capture timer then covers startup,
   exit and draining both streams. It defaults to five seconds. Each Docker
   readiness probe gets 500 ms, shell scripts default to ten seconds and user
-  initialization gets 120 seconds. A failed wait ends capture even if the
-  streams remain open. On failure or cancellation the runner closes the
-  readers and requests SIGKILL once without waiting for delivery.
+  initialization gets 120 seconds. Dedicated threads drain stdout and
+  stderr so blocking reads leave Swift workers free to run the process
+  wait and timer. A failed wait ends capture even if the streams remain
+  open. On failure or cancellation the runner closes the readers and
+  requests SIGKILL once without waiting for delivery.
 - **Relays and the port watcher** share `ComposePipedProcess`. Each gets a
   fresh client and two pipes. If startup fails or its reply times out, the
   plugin closes both local pipe ends before attempting bounded termination.

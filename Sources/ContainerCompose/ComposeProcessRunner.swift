@@ -179,8 +179,8 @@ struct ComposeProcessRunner: Sendable {
                             try Task.checkCancellation()
                             try await process.start()
                             try Task.checkCancellation()
-                            group.addTask { .stdout(try readAll(from: stdout.fileHandleForReading, maxBytes: maxOutputBytes)) }
-                            group.addTask { .stderr(try readAll(from: stderr.fileHandleForReading, maxBytes: maxOutputBytes)) }
+                            group.addTask { .stdout(try await readPipe(stdout, maxBytes: maxOutputBytes)) }
+                            group.addTask { .stderr(try await readPipe(stderr, maxBytes: maxOutputBytes)) }
                             group.addTask { .exit(try await process.wait()) }
 
                             // Observe a failed wait immediately even if a pipe is
@@ -217,6 +217,14 @@ struct ComposeProcessRunner: Sendable {
                 message: "process did not exit within \(timeout)"
             )
         }
+    }
+
+    private static func readPipe(_ pipe: Pipe, maxBytes: Int) async throws -> Data {
+        // A blocking read can occupy the last worker needed to run the
+        // process wait or timeout. Closing the reader wakes this thread.
+        try await ComposeGuestBridge.onThread {
+            Result { try readAll(from: pipe.fileHandleForReading, maxBytes: maxBytes) }
+        }.get()
     }
 
     static func readAll(from handle: FileHandle, maxBytes: Int) throws -> Data {
