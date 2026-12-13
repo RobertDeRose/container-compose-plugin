@@ -25,7 +25,8 @@ package struct ComposeCommand: AsyncParsableCommand {
               container compose exec api sh
               container compose version
               container machine stop compose
-              export DOCKER_HOST="$(container compose --socket-path)"
+              compose_socket="$(container compose --socket-path)" &&
+                  export DOCKER_HOST="$compose_socket"
             """,
         version: ComposeVersion.current
     )
