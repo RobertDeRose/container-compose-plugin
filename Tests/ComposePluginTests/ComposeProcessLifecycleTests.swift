@@ -109,6 +109,24 @@ struct ComposeProcessLifecycleTests {
         try output.fileHandleForWriting.close()
     }
 
+    @Test
+    func closedDownstreamPipeReleasesGuestWriter() async {
+        await #expect(processExitsWith: .success) {
+            // Restore the default only in the child so a regression cannot kill the test runner.
+            signal(SIGPIPE, SIG_DFL)
+            let destination = Pipe()
+            try destination.fileHandleForReading.close()
+            let (drained, completion) = AsyncStream<Void>.makeStream()
+            let output = ComposeProcessIO.output(to: destination.fileHandleForWriting, rewriter: nil, completion: completion)
+            let io = ComposeProcessIO(stdin: nil, outputs: [output], drained: drained, console: nil, inputFlags: nil)
+            try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
+            try await io.waitForOutput()
+            guard ComposeProcessLifecycleTests.pipePeerClosed(output.fileHandleForWriting, events: POLLOUT) else {
+                exit(1)
+            }
+        }
+    }
+
     private static func pipePeerClosed(_ handle: FileHandle, events: Int32) -> Bool {
         var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(events), revents: 0)
         return poll(&descriptor, 1, 0) == 1 && descriptor.revents & Int16(POLLHUP | POLLERR) != 0

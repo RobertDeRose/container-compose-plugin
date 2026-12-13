@@ -139,7 +139,10 @@ a wait ends the local request without undoing the remote operation.
 The caller chooses the process lifetime.
 
 - **Forwarded commands** have no execution deadline. `ComposeProcessIO`
-  forwards signals and drains output after exit. Cancellation or a failed
+  handles terminal resizing separately so a pending resize cannot delay
+  signal forwarding or the guest exit wait. After exit it cancels pending
+  resizes and drains output. A broken host pipeline closes the corresponding
+  guest stream so the writer can detect the disconnect. Cancellation or a failed
   start or wait triggers `ProcessCancellationController`. The caller waits
   for SIGTERM, a two-second grace period and SIGKILL unless exit is confirmed.
   Each signal request has a five-second reply deadline. Only a successful

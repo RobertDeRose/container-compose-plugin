@@ -41,6 +41,8 @@ struct ComposeProcessIO: Sendable {
         let input = Pipe()
         let source = ComposeOSFile(fd: STDIN_FILENO)
         let destination = ComposeOSFile(fd: input.fileHandleForWriting.fileDescriptor)
+        // A guest can close stdin while the host is still writing.
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         let flags = try source.makeNonBlocking()
         do {
             try console?.setraw()
@@ -71,6 +73,8 @@ struct ComposeProcessIO: Sendable {
         rewriter: ComposeHelpOutput.Rewriter?,
         completion: AsyncStream<Void>.Continuation
     ) -> Pipe {
+        // Turn a downstream close into EPIPE without changing the process signal handler.
+        _ = fcntl(destination.fileDescriptor, F_SETNOSIGPIPE, 1)
         let pipe = Pipe()
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
@@ -97,33 +101,12 @@ struct ComposeProcessIO: Sendable {
         do {
             let status = try await withTaskCancellationHandler(
                 operation: {
-                    try await withThrowingTaskGroup(of: Void.self) { group in
-                        try Task.checkCancellation()
-                        try await process.start()
-                        try Task.checkCancellation()
-                        if let console {
-                            // A short command can exit before its first resize.
-                            try? await process.resize(console.size)
-                        }
-                        group.addTask {
-                            for await signal in signalStream {
-                                do {
-                                    if signal == SIGWINCH, let console {
-                                        try await process.resize(console.size)
-                                    } else {
-                                        try await process.kill(signal)
-                                    }
-                                } catch {
-                                    log.error("Failed to forward signal", metadata: ["signal": "\(signal)", "error": "\(error)"])
-                                }
-                            }
-                        }
-                        defer { group.cancelAll() }
-                        let status = try await process.wait()
-                        cancellation.processExited()
-                        try await waitForOutput()
-                        return status
-                    }
+                    try Task.checkCancellation()
+                    try await process.start()
+                    try Task.checkCancellation()
+                    let status = try await waitForExit(of: process, signals: signalStream, cancellation: cancellation, log: log)
+                    try await waitForOutput()
+                    return status
                 },
                 onCancel: {
                     cancellation.cancel()
@@ -139,6 +122,53 @@ struct ComposeProcessIO: Sendable {
             cancellation.cancel()
             await cancellation.waitForCompletion()
             throw error
+        }
+    }
+
+    /// Forwards signals and terminal changes independently until the guest wait ends.
+    private func waitForExit(
+        of process: any ClientProcess,
+        signals: AsyncStream<Int32>,
+        cancellation: ProcessCancellationController,
+        log: Logger
+    ) async throws -> Int32 {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            // Read the current size on demand. One pending change covers a burst of resizes.
+            let (resizes, resize) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            if let console {
+                group.addTask {
+                    // A short command can exit before its first resize.
+                    try? await process.resize(console.size)
+                    for await _ in resizes {
+                        guard !Task.isCancelled else { return }
+                        do {
+                            try await process.resize(console.size)
+                        } catch {
+                            guard !Task.isCancelled else { return }
+                            log.error("Failed to resize terminal", metadata: ["error": "\(error)"])
+                        }
+                    }
+                }
+            }
+            group.addTask {
+                for await signal in signals {
+                    guard !Task.isCancelled else { return }
+                    if signal == SIGWINCH, console != nil {
+                        resize.yield()
+                        continue
+                    }
+                    do {
+                        try await process.kill(signal)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        log.error("Failed to forward signal", metadata: ["signal": "\(signal)", "error": "\(error)"])
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            let status = try await process.wait()
+            cancellation.processExited()
+            return status
         }
     }
 

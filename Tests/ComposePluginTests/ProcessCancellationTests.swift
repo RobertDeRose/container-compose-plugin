@@ -87,6 +87,31 @@ struct ProcessCancellationTests {
         _ = try? await task.value
         #expect(signals.first == SIGUSR2)
     }
+
+    @Test(arguments: [1, 2])
+    func stalledResizeDoesNotBlockSignalsOrExit(stallOn: Int) async throws {
+        let (parent, console) = try Terminal.create()
+        defer {
+            try? parent.handle.close()
+            try? console.handle.close()
+        }
+        let io = ComposeProcessIO(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: console, inputFlags: nil)
+        let process = BlockingStartProcess(stallOnResize: stallOn)
+        let task = Task { try await io.handleProcess(process: process, log: Logger(label: "test.resize")) }
+        defer { task.cancel() }
+        try await waitUntil { await process.startEntered }
+        await process.releaseStart()
+        try await waitUntil { await process.resizeCount == 1 }
+        if stallOn == 2 {
+            raise(SIGWINCH)
+            try await waitUntil { await process.resizeCount == 2 }
+        }
+        try await waitUntil { await process.waitEntered }
+        raise(SIGUSR2)
+        try await waitUntil { await process.recordedSignals() == [SIGUSR2] }
+        #expect(try await task.value == 0)
+        #expect(await process.resizeCancelled)
+    }
 }
 
 private actor CancellationTestProcess: ClientProcess {
@@ -108,11 +133,19 @@ private actor CancellationTestProcess: ClientProcess {
 
 private actor BlockingStartProcess: ClientProcess {
     nonisolated let id = "blocking-start"
+    private let stallOnResize: Int?
     private(set) var startEntered = false
+    private(set) var waitEntered = false
+    private(set) var resizeCount = 0
+    private(set) var resizeCancelled = false
     private var startContinuation: CheckedContinuation<Void, Never>?
     private var signals = [Int32]()
     private var exitCode: Int32?
     private var waitContinuation: CheckedContinuation<Int32, Never>?
+
+    init(stallOnResize: Int? = nil) {
+        self.stallOnResize = stallOnResize
+    }
 
     func start() async throws {
         startEntered = true
@@ -127,7 +160,12 @@ private actor BlockingStartProcess: ClientProcess {
         startContinuation = nil
     }
 
-    func resize(_ size: Terminal.Size) async throws {}
+    func resize(_ size: Terminal.Size) async throws {
+        resizeCount += 1
+        guard resizeCount == stallOnResize else { return }
+        defer { resizeCancelled = Task.isCancelled }
+        try await Task.sleep(for: .seconds(15))
+    }
 
     func kill(_ signal: Int32) async throws {
         signals.append(signal)
@@ -139,6 +177,7 @@ private actor BlockingStartProcess: ClientProcess {
     }
 
     func wait() async throws -> Int32 {
+        waitEntered = true
         if let exitCode {
             return exitCode
         }

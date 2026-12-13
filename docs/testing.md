@@ -54,8 +54,9 @@ LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 swift test --filter captureEndsWithBothWri
 - The port forwarder: discovery, backoff, failure counting, binding rules,
   conflict detection, and relay behavior.
 - Help rewriting, Bash command completion and shared Bash, Zsh and Fish suggestions.
-- Process lifecycle: signal translation, withheld and late replies,
-  failed waits with open pipes, output draining, cancellation races and bounded termination.
+- Process lifecycle: signal translation and forwarding during stalled terminal
+  resizes, withheld and late replies, failed waits with open pipes, broken
+  pipelines, output draining, cancellation races and bounded termination.
 
 `Tests/ComposeSupportTests` (portable):
 
