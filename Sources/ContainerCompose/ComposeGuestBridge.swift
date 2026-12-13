@@ -18,11 +18,26 @@ enum ComposeGuestBridge {
     static let outputDrainTimeout: Duration = .seconds(3)
     static let disconnectPollInterval: Duration = .seconds(1)
 
+    private static let activation = "GO"
+    static let activationLine = Data("\(activation)\n".utf8)
+
+    /// Lets the relay dial only after the host has received the startup reply.
+    ///
+    /// A queued start can outlive both termination requests. In that case
+    /// stdin is already closed, so the script exits without connecting.
+    static func configuration(script: String, arguments: [String]) -> ProcessConfiguration {
+        let guarded = """
+            IFS= read -r activation && [[ "$activation" == "\(activation)" ]] || exit 1
+            \(script)
+            """
+        return ComposeEnvironment.daemonProcess(executable: "/bin/bash", arguments: ["-c", guarded, "relay"] + arguments)
+    }
+
     /// Starts a guest relay and takes ownership of the connection on success.
     ///
     /// - Throws: A startup error, leaving the connection open for a retry.
     static func bridge(_ connection: Int32, containerID: String, configuration: ProcessConfiguration, log: Logger) async throws {
-        let guest = try await ComposePipedProcess.start(containerID: containerID, configuration: configuration, log: log)
+        let guest = try await ComposePipedProcess.start(containerID: containerID, configuration: configuration, initialInput: activationLine, log: log)
         await relay(connection, process: guest.process, input: guest.input, output: guest.output, log: log)
     }
 
@@ -230,9 +245,14 @@ struct ComposePipedProcess {
 
     /// Starts one guest process on a fresh connection to survive API server restarts.
     ///
+    /// - Parameters:
+    ///   - containerID: Running container that hosts the guest process.
+    ///   - configuration: Command and environment for the relay or watcher.
+    ///   - initialInput: A short control message to write only after startup succeeds.
+    ///   - log: Destination for termination diagnostics if startup fails.
     /// - Returns: The started process and the local ends of its stdin and stdout pipes.
-    /// - Throws: An allocation, transfer or startup error after cleaning up local resources.
-    static func start(containerID: String, configuration: ProcessConfiguration, log: Logger) async throws -> Self {
+    /// - Throws: An allocation, transfer, startup or write error after cleaning up local resources.
+    static func start(containerID: String, configuration: ProcessConfiguration, initialInput: Data? = nil, log: Logger) async throws -> Self {
         let input = try ComposeRelayPipe()
         let output = try ComposeRelayPipe()
         let process = try await ComposeProcessClient().createProcess(
@@ -241,17 +261,21 @@ struct ComposePipedProcess {
             configuration: configuration,
             stdio: [input.takeReadEnd(), output.takeWriteEnd(), nil]
         )
-        return try await start(process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: log)
+        return try await start(process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), initialInput: initialInput, log: log)
     }
 
     /// Takes ownership of both local pipe ends and hands them to the caller on success.
-    static func start(_ process: any ClientProcess, input: Int32, output: Int32, log: Logger) async throws -> Self {
+    static func start(_ process: any ClientProcess, input: Int32, output: Int32, initialInput: Data? = nil, log: Logger) async throws -> Self {
         do {
             try await process.start()
+            if let initialInput {
+                try Task.checkCancellation()
+                try FileHandle(fileDescriptor: input, closeOnDealloc: false).write(contentsOf: initialInput)
+            }
             return Self(process: process, input: input, output: output)
         } catch {
-            // A lost reply can leave the guest running. Deliver EOF to the
-            // watcher even if neither signal request reaches the runtime.
+            // EOF stops a watcher or an unconfirmed relay even if neither
+            // signal request reaches the runtime.
             _ = close(input)
             _ = close(output)
             let termination = ProcessCancellationController(process: process, log: log)

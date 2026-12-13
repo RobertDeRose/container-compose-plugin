@@ -158,10 +158,15 @@ The caller chooses the process lifetime.
   open. On failure or cancellation the runner closes the readers and
   requests SIGKILL once without waiting for delivery.
 - **Relays and the port watcher** share `ComposePipedProcess`. Each gets a
-  fresh client and two pipes. If startup fails or its reply times out, the
-  plugin closes both local pipe ends before attempting bounded termination.
-  This lets the watcher exit on stdin EOF even if signal delivery stalls.
-  After successful startup the bridge owns each relay.
+  fresh client and two pipes. The socket and port relays wait for a `GO` line
+  on stdin before connecting. The host sends it after the runtime confirms
+  startup and before copying any client bytes. The guest shell consumes
+  that line, so a server can speak first and the payload stays intact.
+  The watcher needs no startup message.
+
+  If startup or confirmation fails, the plugin closes both local pipe ends
+  before attempting bounded termination. Even if both signals arrive too
+  early, a late relay sees EOF and exits without opening its target.
 
 If a host service stops responding entirely, the plugin can stop waiting but
 cannot prove the guest process is gone. Inspect or stop the machine after
@@ -197,11 +202,11 @@ signal forces immediate exit.
 
 ### Docker socket
 
-Each client connection becomes one guest process, `docker system
-dial-stdio`, talking to `/etc/docker/docker.sock`. The process is created
-over a fresh XPC connection so an API server restart does not break later
-connections. `ComposeGuestBridge` copies between the client socket and the
-guest process's stdin and stdout pipes.
+After startup confirmation the guest shell replaces itself with
+`docker system dial-stdio`, which talks to `/etc/docker/docker.sock`.
+Each guest process uses a fresh XPC connection so an API server restart
+does not break later connections. `ComposeGuestBridge` copies between the
+client socket and the guest process's stdin and stdout pipes.
 
 Pipes, not the socket itself, are passed as the guest's stdio because of
 half-closes. The runtime turns a closed stdin pipe into EOF in the guest, but
@@ -275,9 +280,10 @@ Each accepted connection is relayed by a small `bash` script in the guest,
 over process stdio, not over the machine's network address. The host cannot
 always reach that address (a firewall can block the vmnet bridge), and a port
 published on `127.0.0.1` in the guest is only reachable from inside anyway.
-The script opens the connection with `/dev/tcp`, then runs two `socat -u`
-copies: one from stdin to the server, which shuts down its sending side at
-the client's EOF, and one from the server to stdout. The script exits when
+After startup confirmation the script opens the connection with `/dev/tcp`
+and starts two `socat -u` processes. One copies stdin to the server and
+shuts down its sending side at the client's EOF. The other copies the
+server's response to stdout. The script exits when
 the server-to-client copy ends, because the runtime closes the host's output
 pipe only on process exit. A single `socat` cannot do this: it either waits
 for both directions, holding a close-delimited reply open, or exits a timeout

@@ -39,7 +39,7 @@ final class ComposePortForwarder: @unchecked Sendable {
     /// shuts down the socket's sending side at the client's EOF, and the relay
     /// exits once the server-to-client copy reaches the server's EOF.
     /// Background commands get `/dev/null` as stdin unless redirected.
-    static let relayScript = """
+    private static let relayScript = """
         exec 3<>"/dev/tcp/$1/$2" || exit 1
         socat -u STDIN FD:3,shut-down <&0 >/dev/null 2>&1 &
         writer=$!
@@ -55,7 +55,7 @@ final class ComposePortForwarder: @unchecked Sendable {
     ///
     /// The forwarder ends the relay when the client goes away.
     static func relayConfiguration(address: String, port: UInt16) -> ProcessConfiguration {
-        ComposeEnvironment.daemonProcess(executable: "/bin/bash", arguments: ["-c", relayScript, "relay", address, "\(port)"])
+        ComposeGuestBridge.configuration(script: relayScript, arguments: [address, "\(port)"])
     }
 
     /// The running machine's published ports, each with the guest address

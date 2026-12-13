@@ -296,10 +296,33 @@ struct ComposeSocketForwarderTests {
     @Test
     func dialStdioTargetsTheGuestDaemon() {
         let configuration = ComposeSocketForwarder.dialStdioConfiguration
-        #expect(configuration.executable == "/usr/bin/docker")
-        #expect(configuration.arguments == ["system", "dial-stdio"])
+        #expect(configuration.executable == "/bin/bash")
+        #expect(configuration.arguments.suffix(3) == ["/usr/bin/docker", "system", "dial-stdio"])
         #expect(configuration.environment.contains("DOCKER_HOST=\(ComposeEnvironment.innerDockerHost)"))
         #expect(!configuration.terminal)
+    }
+
+    @Test(arguments: [true, false])
+    func socketRelayWaitsForConfirmationBeforeExec(confirmed: Bool) async throws {
+        let configuration = ComposeSocketForwarder.dialStdioConfiguration
+        // Substitute cat for Docker so the test can observe exactly what reaches the command.
+        let arguments = Array(configuration.arguments.dropLast(3)) + ["/bin/cat"]
+        let input = Pipe()
+        let output = Pipe()
+        let payload = Data([0, 255, 10]) + ComposeGuestBridge.activationLine
+        if confirmed {
+            try input.fileHandleForWriting.write(contentsOf: ComposeGuestBridge.activationLine + payload)
+        }
+        try input.fileHandleForWriting.close()
+        let relay = try IsolatedChild.spawn(
+            configuration.executable, arguments, stdin: input.fileHandleForReading.fileDescriptor, stdout: output.fileHandleForWriting.fileDescriptor
+        )
+        defer { relay.kill() }
+        try output.fileHandleForWriting.close()
+        let status = try #require(await relay.status(within: .seconds(3)))
+        #expect((status == 0) == confirmed)
+        let received = try output.fileHandleForReading.readToEnd() ?? Data()
+        #expect(received == (confirmed ? payload : Data()))
     }
 
     @Test

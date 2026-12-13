@@ -26,24 +26,48 @@ struct ComposeProcessLifecycleTests {
             #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
         }
         await #expect(throws: ContainerizationError.self) {
-            try await ComposePipedProcess.start(process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: Logger(label: "test.start"))
+            try await ComposePipedProcess.start(
+                process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start")
+            )
         }
+        try #require(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
+        #expect(try guestInput.readToEnd() == nil)
         #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
     }
 
-    @Test
-    func successfulStartupHandsOffBothPipes() async throws {
+    @Test(arguments: [true, false])
+    func successfulStartupHandsOffBothPipes(relay: Bool) async throws {
         let input = try ComposeRelayPipe()
         let output = try ComposeRelayPipe()
         let guestInput = input.takeReadEnd()
         let guestOutput = output.takeWriteEnd()
-        let guest = try await ComposePipedProcess.start(MockClientProcess(), input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: Logger(label: "test.start"))
-        defer {
-            close(guest.input)
-            close(guest.output)
-        }
+        let guest = try await ComposePipedProcess.start(
+            MockClientProcess(), input: input.takeOwnedEnd(), output: output.takeOwnedEnd(),
+            initialInput: relay ? ComposeGuestBridge.activationLine : nil, log: Logger(label: "test.start")
+        )
+        defer { close(guest.output) }
         #expect(!pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
         #expect(!pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
+        close(guest.input)
+        #expect(try guestInput.readToEnd() == (relay ? ComposeGuestBridge.activationLine : nil))
+    }
+
+    @Test
+    func failedActivationClosesPipesAndTerminatesTheGuest() async throws {
+        let input = try ComposeRelayPipe()
+        let output = try ComposeRelayPipe()
+        try input.takeReadEnd().close()
+        let writer = input.takeOwnedEnd()
+        _ = fcntl(writer, F_SETNOSIGPIPE, 1)
+        let guestOutput = output.takeWriteEnd()
+        let process = MockClientProcess {
+            #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
+        }
+        await #expect(throws: (any Error).self) {
+            try await ComposePipedProcess.start(
+                process, input: writer, output: output.takeOwnedEnd(), initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start"))
+        }
+        #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
     }
 
     @Test(arguments: [true, false])

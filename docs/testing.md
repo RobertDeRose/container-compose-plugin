@@ -49,10 +49,12 @@ LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 swift test --filter captureEndsWithBothWri
 - Environment and working-directory policy.
 - Idle policy validation on reuse and separate CPU, memory and image checks on creation.
 - Ownership verification and machine configuration checks.
-- The Docker socket forwarder: locking, replacement, probes, half-closes,
+- Both relays wait for startup confirmation. Tests cover abandoned starts,
+  failed confirmation writes and preservation of binary payloads.
+- Docker socket forwarding covers locking, replacement, probes, half-closes,
   delayed exit after output EOF, blocked pipe cleanup and draining.
-- The port forwarder: discovery, backoff, failure counting, binding rules,
-  conflict detection, and relay behavior.
+- Port forwarding covers discovery, backoff, failure counting, binding rules,
+  conflict detection, server-first replies and half-closed streams.
 - Help rewriting, Bash command completion and shared Bash, Zsh and Fish suggestions.
 - Process lifecycle: signal translation and forwarding during stalled terminal
   resizes, withheld and late replies, failed waits with open pipes, broken

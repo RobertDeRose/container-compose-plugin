@@ -92,7 +92,7 @@ final class ComposeSocketForwarder: @unchecked Sendable {
         }
     }
 
-    static let dialStdioConfiguration = ComposeEnvironment.daemonProcess(executable: "/usr/bin/docker", arguments: ["system", "dial-stdio"])
+    static let dialStdioConfiguration = ComposeGuestBridge.configuration(script: #"exec "$@""#, arguments: ["/usr/bin/docker", "system", "dial-stdio"])
 
     /// Answers with a Docker API error so clients report the cause instead of
     /// an unexplained EOF.

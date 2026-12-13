@@ -233,8 +233,25 @@ struct ComposePortForwarderTests {
     func relayTargetsThePublishedAddress() {
         let configuration = ComposePortForwarder.relayConfiguration(address: "::1", port: 4000)
         #expect(configuration.executable == "/bin/bash")
-        #expect(configuration.arguments == ["-c", ComposePortForwarder.relayScript, "relay", "::1", "4000"])
+        #expect(configuration.arguments.suffix(3) == ["relay", "::1", "4000"])
         #expect(!configuration.terminal)
+    }
+
+    @Test(arguments: ["", "NO\n", "GO"])
+    func unconfirmedRelayNeverConnects(prefix: String) async throws {
+        let server = try TCPServer()
+        defer { server.close() }
+        let configuration = ComposePortForwarder.relayConfiguration(address: "127.0.0.1", port: server.port)
+        let input = Pipe()
+        try input.fileHandleForWriting.write(contentsOf: Data(prefix.utf8))
+        try input.fileHandleForWriting.close()
+        let relay = try IsolatedChild.spawn(configuration.executable, configuration.arguments, stdin: input.fileHandleForReading.fileDescriptor)
+        defer { relay.kill() }
+        let status = try #require(await relay.status(within: .seconds(3)))
+        #expect(status != 0)
+        // Even a short-lived connection would still be in the accept queue.
+        var listener = pollfd(fd: server.descriptor, events: Int16(POLLIN), revents: 0)
+        #expect(poll(&listener, 1, 0) == 0)
     }
 
     /// Runs the relay script with the host's bash and a host socat.
@@ -257,7 +274,9 @@ struct ComposePortForwarderTests {
             if let writer { close(writer) }
             relay.kill()
         }
-        _ = input.withUnsafeBytes { write(stdin[1], $0.baseAddress, $0.count) }
+        let request = ComposeGuestBridge.activationLine + input
+        _ = fcntl(stdin[1], F_SETNOSIGPIPE, 1)
+        #expect(request.withUnsafeBytes { write(stdin[1], $0.baseAddress, $0.count) } == request.count)
         if halfClose {
             close(stdin[1])
             writer = nil
@@ -298,7 +317,7 @@ struct ComposePortForwarderTests {
     }
 
     private static func echoAfterEndOfInput(_ server: TCPServer) {
-        let connection = server.acceptOne()
+        guard let connection = server.acceptOne() else { return }
         defer { Darwin.close(connection) }
         var buffer = [UInt8](repeating: 0, count: 4096)
         var received = Data()
@@ -314,22 +333,24 @@ struct ComposePortForwarderTests {
 
     /// A close-delimited reply must end, and the relay exit, while the
     /// client still has its writing side open.
-    @Test(.enabled(if: hostSocat != nil))
-    func relayEndsWhenTheServerCloses() async throws {
+    @Test(.enabled(if: hostSocat != nil), arguments: [false, true])
+    func relayEndsWhenTheServerCloses(serverFirst: Bool) async throws {
         let server = try TCPServer()
         defer { server.close() }
         let reply = Task {
             await ComposeGuestBridge.onThread {
-                let connection = server.acceptOne()
-                var buffer = [UInt8](repeating: 0, count: 64)
-                _ = read(connection, &buffer, buffer.count)
+                guard let connection = server.acceptOne() else { return }
+                if !serverFirst {
+                    var buffer = [UInt8](repeating: 0, count: 64)
+                    _ = read(connection, &buffer, buffer.count)
+                }
                 _ = "HTTP/1.0 200 OK\r\n\r\nbody".withCString { write(connection, $0, strlen($0)) }
                 Darwin.close(connection)
             }
         }
         let (output, exited) = try await Self.runRelay(
             port: server.port,
-            input: Data("GET / HTTP/1.0\r\n\r\n".utf8),
+            input: serverFirst ? Data() : Data("GET / HTTP/1.0\r\n\r\n".utf8),
             halfClose: false
         )
         await reply.value
@@ -890,11 +911,13 @@ private struct TCPServer: Sendable {
     ///
     /// Darwin has no accept4, so a spawn between the two calls can still inherit it;
     /// tests spawn with POSIX_SPAWN_CLOEXEC_DEFAULT, which passes only stdio.
-    func acceptOne() -> Int32 {
+    func acceptOne() -> Int32? {
+        // A broken startup handshake must fail the test instead of blocking accept.
+        var listener = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&listener, 1, 5_000) == 1 else { return nil }
         let connection = accept(descriptor, nil, nil)
-        if connection >= 0 {
-            _ = fcntl(connection, F_SETFD, FD_CLOEXEC)
-        }
+        guard connection >= 0 else { return nil }
+        _ = fcntl(connection, F_SETFD, FD_CLOEXEC)
         return connection
     }
 
