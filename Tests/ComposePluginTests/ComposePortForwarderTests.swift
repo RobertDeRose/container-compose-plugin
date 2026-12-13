@@ -378,6 +378,35 @@ struct ComposePortForwarderTests {
 
     // MARK: Watcher outcomes
 
+    @Test(arguments: [true, false])
+    func shutdownClosesWatcherPipesEvenWhenKillFails(stopBeforeRegistration: Bool) async throws {
+        let source = ComposeGuestPortSource(log: Logger(label: "test.watcher"))
+        let output = try closeOnExecPipe()
+        let lifeline = try closeOnExecPipe()
+        defer {
+            close(output[1])
+            close(lifeline[0])
+        }
+        let process = ScriptedClientProcess(killFails: true)
+        let reports = Reports()
+        _ = "ports 0.0.0.0/80\n".withCString { write(output[1], $0, strlen($0)) }
+        if stopBeforeRegistration { source.stopWatching() }
+        let watcher = Task {
+            await source.follow(process: process, reader: output[0], lifeline: lifeline[1]) { targets in
+                reports.record(targets)
+                source.stopWatching()
+            }
+        }
+        // The guest cannot exit until it sees EOF. Release its wait even if the check fails.
+        let closed: Void? = try? await waitUntil { pipePeerClosed(lifeline[0], events: POLLIN) }
+        await process.exit()
+        #expect(await watcher.value == .stopped)
+        #expect(closed != nil)
+        #expect(await process.signals == [SIGKILL])
+        #expect(reports.values == (stopBeforeRegistration ? [] : [[80: "127.0.0.1"]]))
+        try await waitUntil { pipePeerClosed(output[1], events: POLLOUT) }
+    }
+
     /// A watcher that reported and then went quiet is stalled, not a
     /// successful check, and is ended.
     @Test(.timeLimit(.minutes(1)))
@@ -391,7 +420,7 @@ struct ComposePortForwarderTests {
         let process = ScriptedClientProcess()
         _ = "ports 0.0.0.0/80\n".withCString { write(output[1], $0, strlen($0)) }
         let reports = Reports()
-        let outcome = await ComposeGuestPortSource.follow(
+        let outcome = await ComposeGuestPortSource(log: Logger(label: "test.watcher")).follow(
             process: process,
             reader: output[0],
             lifeline: lifeline[1],
@@ -416,7 +445,7 @@ struct ComposePortForwarderTests {
         close(output[1])
         await process.exit()
         let reports = Reports()
-        let outcome = await ComposeGuestPortSource.follow(
+        let outcome = await ComposeGuestPortSource(log: Logger(label: "test.watcher")).follow(
             process: process,
             reader: output[0],
             lifeline: lifeline[1],
@@ -437,7 +466,7 @@ struct ComposePortForwarderTests {
             close(lifeline[0])
         }
         let process = ScriptedClientProcess(waitFails: true)
-        let outcome = await ComposeGuestPortSource.follow(
+        let outcome = await ComposeGuestPortSource(log: Logger(label: "test.watcher")).follow(
             process: process,
             reader: output[0],
             lifeline: lifeline[1],
@@ -592,15 +621,17 @@ actor ScriptedClientProcess: ClientProcess {
     private let exitOn: Int32?
     private let closingOnExit: Int32?
     private let waitFails: Bool
+    private let killFails: Bool
     private(set) var signals: [Int32] = []
     private var exited = false
     private var descriptorClosed = false
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
-    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, waitFails: Bool = false) {
+    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, waitFails: Bool = false, killFails: Bool = false) {
         self.exitOn = exitOn
         self.closingOnExit = closingOnExit
         self.waitFails = waitFails
+        self.killFails = killFails
     }
 
     func start() async throws {}
@@ -608,6 +639,7 @@ actor ScriptedClientProcess: ClientProcess {
 
     func kill(_ signal: Int32) async throws {
         signals.append(signal)
+        if killFails { throw ContainerizationError(.interrupted, message: "signal delivery failed") }
         if signal == exitOn {
             exit()
         }

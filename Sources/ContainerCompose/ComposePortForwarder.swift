@@ -82,6 +82,8 @@ final class ComposePortForwarder: @unchecked Sendable {
         case exited(reported: Bool)
         /// The watcher could not be started.
         case notStarted
+        /// The forwarder requested shutdown.
+        case stopped
         /// The watcher stopped reporting, or its output ended without it
         /// exiting, and it was ended.
         case stalled
@@ -134,6 +136,7 @@ final class ComposePortForwarder: @unchecked Sendable {
                 let outcome = await source.watch(containerID: containerID) { [self] targets in
                     await update(route: Route(containerID: containerID, targets: targets))
                 }
+                if outcome == .stopped { return }
                 if outcome == .exited(reported: true) {
                     failures = 0
                     delay = minimumRetryDelay

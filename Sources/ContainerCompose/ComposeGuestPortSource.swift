@@ -89,7 +89,7 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
     private let log: Logger
     private let lock = NSLock()
     private var stopped = false
-    private var watcher: (any ClientProcess)?
+    private var stopRequest: AsyncStream<Void>.Continuation?
     private var foreignReported = false
     /// The backing container whose guest token last matched.
     ///
@@ -143,19 +143,18 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
     }
 
     func stopWatching() {
-        let process = lock.withLock {
+        let request = lock.withLock {
             stopped = true
-            return watcher
+            return stopRequest
         }
-        if let process {
-            Task { try? await process.kill(SIGKILL) }
-        }
+        request?.finish()
     }
 
     func watch(
         containerID: String,
         report: @escaping @Sendable ([UInt16: String]) async -> Void
     ) async -> ComposePortForwarder.WatchOutcome {
+        guard !lock.withLock({ stopped }) else { return .stopped }
         let guest: ComposePipedProcess
         do {
             guest = try await ComposePipedProcess.start(containerID: containerID, configuration: Self.watchConfiguration, log: log)
@@ -163,20 +162,14 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
             log.debug("Cannot start the published port watcher", metadata: ["error": "\(error)"])
             return .notStarted
         }
-        let process = guest.process
-        let alreadyStopped = lock.withLock {
-            watcher = process
-            return stopped
-        }
-        defer { lock.withLock { watcher = nil } }
-        if alreadyStopped {
-            try? await process.kill(SIGKILL)
-        }
-        return await Self.follow(process: process, reader: guest.output, lifeline: guest.input, report: report)
+        return await follow(process: guest.process, reader: guest.output, lifeline: guest.input, report: report)
     }
 
-    /// Applies the watcher's reports until it ends, and works out how.
-    static func follow(
+    /// Applies reports until the watcher ends or shutdown is requested.
+    ///
+    /// Takes ownership of both descriptors, including when startup finishes
+    /// after shutdown. Only this method closes the watcher's stdin.
+    func follow(
         process: any ClientProcess,
         reader: Int32,
         lifeline: Int32,
@@ -187,12 +180,31 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         enum End: Equatable {
             case reports(reported: Bool)
             case stalled
+            case stopped
             case exited
             case waitFailed
             case graceElapsed
         }
+        let (stop, request) = AsyncStream<Void>.makeStream()
+        let registered = lock.withLock {
+            guard !stopped else { return false }
+            stopRequest = request
+            return true
+        }
+        guard registered else {
+            _ = close(lifeline)
+            _ = close(reader)
+            try? await process.kill(SIGKILL)
+            return .stopped
+        }
+        defer { lock.withLock { stopRequest = nil } }
         let events = Self.lines(from: reader, timeout: heartbeatTimeout)
         return await withTaskGroup(of: End.self) { group in
+            group.addTask {
+                var iterator = stop.makeAsyncIterator()
+                _ = await iterator.next()
+                return .stopped
+            }
             group.addTask {
                 var reported = false
                 for await event in events {
@@ -230,7 +242,7 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
                 // Output that ended without stalling most likely means an
                 // exit about to be confirmed.
                 case .reports: true
-                case .stalled, .waitFailed, .graceElapsed: false
+                case .stalled, .stopped, .waitFailed, .graceElapsed: false
                 }
             if awaitingTheOtherSide {
                 group.addTask {
@@ -241,16 +253,18 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
                     ends.append(second)
                 }
             }
+            // Ending the report stream also stops its reader thread.
+            group.cancelAll()
             if !ends.contains(.exited) {
                 try? await process.kill(SIGKILL)
             }
-            // Ending the report stream also stops its reader thread.
-            group.cancelAll()
             for await end in group {
                 ends.append(end)
             }
             let reported = ends.contains { if case .reports(reported: true) = $0 { true } else { false } }
             switch first {
+            case .stopped:
+                return .stopped
             case .exited:
                 return .exited(reported: reported)
             case .waitFailed:

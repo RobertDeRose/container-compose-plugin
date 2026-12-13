@@ -248,9 +248,11 @@ double from 2 to 30 seconds, and immediately when the CLI or a Docker
 connection nudges it. A watcher that cannot start, exits without reporting,
 goes silent for 75 seconds, or whose wait fails counts as a failed check.
 Listeners stay open until three checks in a row fail or the machine is known
-to be stopped, so a transient error never drops working forwards. When the
-forwarder stops reading a watcher it closes the watcher's stdin as well as
-killing it, so the watcher ends on EOF even if the kill cannot be delivered.
+to be stopped, so a transient error never drops working forwards. Shutdown
+wakes the watcher even while it is reporting normally. The forwarder closes
+the watcher's stdin before requesting SIGKILL so EOF can stop the watcher
+if the signal fails. If startup finishes after shutdown, the forwarder
+closes both pipes without accepting any reports.
 
 Binding rules:
 
