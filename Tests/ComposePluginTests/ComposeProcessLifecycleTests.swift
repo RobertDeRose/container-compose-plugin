@@ -22,8 +22,8 @@ struct ComposeProcessLifecycleTests {
         let guestInput = input.takeReadEnd()
         let guestOutput = output.takeWriteEnd()
         let process = MockClientProcess(startFails: true) {
-            #expect(Self.pipePeerClosed(guestInput, events: POLLIN))
-            #expect(Self.pipePeerClosed(guestOutput, events: POLLOUT))
+            #expect(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
+            #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
         }
         await #expect(throws: ContainerizationError.self) {
             try await ComposePipedProcess.start(process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), log: Logger(label: "test.start"))
@@ -42,8 +42,8 @@ struct ComposeProcessLifecycleTests {
             close(guest.input)
             close(guest.output)
         }
-        #expect(!Self.pipePeerClosed(guestInput, events: POLLIN))
-        #expect(!Self.pipePeerClosed(guestOutput, events: POLLOUT))
+        #expect(!pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
+        #expect(!pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
     }
 
     @Test(arguments: [true, false])
@@ -104,32 +104,33 @@ struct ComposeProcessLifecycleTests {
         let io = ComposeProcessIO(stdin: nil, outputs: [output], drained: drained, console: nil, inputFlags: nil)
         try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
         try await io.waitForOutput()
-        #expect(Self.pipePeerClosed(output.fileHandleForWriting, events: POLLOUT))
+        #expect(pipePeerClosed(output.fileHandleForWriting.fileDescriptor, events: POLLOUT))
         try io.close()
         try output.fileHandleForWriting.close()
     }
 
     @Test
-    func closedDownstreamPipeReleasesGuestWriter() async {
+    func closedDownstreamPipeReleasesGuestWriterWithoutChangingSharedFlags() async {
         await #expect(processExitsWith: .success) {
             // Restore the default only in the child so a regression cannot kill the test runner.
             signal(SIGPIPE, SIG_DFL)
             let destination = Pipe()
             try destination.fileHandleForReading.close()
-            let (drained, completion) = AsyncStream<Void>.makeStream()
-            let output = ComposeProcessIO.output(to: destination.fileHandleForWriting, rewriter: nil, completion: completion)
-            let io = ComposeProcessIO(stdin: nil, outputs: [output], drained: drained, console: nil, inputFlags: nil)
+            // Retain a second descriptor just as a parent sharing the pipe would.
+            let writer = destination.fileHandleForWriting.fileDescriptor
+            guard dup2(writer, STDOUT_FILENO) >= 0 else { exit(1) }
+            let io = try ComposeProcessIO.create(tty: false)
+            defer { try? io.close() }
+            let output = io.outputs[0]
+            try io.outputs[1].fileHandleForWriting.close()
             try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
             try await io.waitForOutput()
-            guard ComposeProcessLifecycleTests.pipePeerClosed(output.fileHandleForWriting, events: POLLOUT) else {
+            guard fcntl(writer, F_GETNOSIGPIPE) == 0,
+                pipePeerClosed(output.fileHandleForWriting.fileDescriptor, events: POLLOUT)
+            else {
                 exit(1)
             }
         }
-    }
-
-    private static func pipePeerClosed(_ handle: FileHandle, events: Int32) -> Bool {
-        var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(events), revents: 0)
-        return poll(&descriptor, 1, 0) == 1 && descriptor.revents & Int16(POLLHUP | POLLERR) != 0
     }
 
     @Test
@@ -192,8 +193,8 @@ struct ComposeProcessLifecycleTests {
         } catch let error as ContainerizationError {
             #expect(error.isCode(waitFails ? .interrupted : .timeout))
         }
-        #expect(Self.pipePeerClosed(stdout.fileHandleForWriting, events: POLLOUT))
-        #expect(Self.pipePeerClosed(stderr.fileHandleForWriting, events: POLLOUT))
+        #expect(pipePeerClosed(stdout.fileHandleForWriting.fileDescriptor, events: POLLOUT))
+        #expect(pipePeerClosed(stderr.fileHandleForWriting.fileDescriptor, events: POLLOUT))
     }
 
     @Test
@@ -300,4 +301,10 @@ private actor BlockingComposeProcess: ClientProcess {
     func wait() async throws -> Int32 { 0 }
 
     func recordedSignals() -> [Int32] { signals }
+}
+
+/// Checks the peer without reading buffered data or writing to a closed pipe.
+func pipePeerClosed(_ fd: Int32, events: Int32) -> Bool {
+    var descriptor = pollfd(fd: fd, events: Int16(events), revents: 0)
+    return poll(&descriptor, 1, 0) == 1 && descriptor.revents & Int16(POLLHUP | POLLERR) != 0
 }

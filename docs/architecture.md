@@ -141,8 +141,9 @@ The caller chooses the process lifetime.
 - **Forwarded commands** have no execution deadline. `ComposeProcessIO`
   handles terminal resizing separately so a pending resize cannot delay
   signal forwarding or the guest exit wait. After exit it cancels pending
-  resizes and drains output. A broken host pipeline closes the corresponding
-  guest stream so the writer can detect the disconnect. Cancellation or a failed
+  resizes and drains output. The CLI ignores SIGPIPE locally so it can handle
+  a broken pipeline without changing the parent's pipe settings. It closes the
+  corresponding guest stream to wake the writer. Cancellation or a failed
   start or wait triggers `ProcessCancellationController`. The caller waits
   for SIGTERM, a two-second grace period and SIGKILL unless exit is confirmed.
   Each signal request has a five-second reply deadline. Only a successful

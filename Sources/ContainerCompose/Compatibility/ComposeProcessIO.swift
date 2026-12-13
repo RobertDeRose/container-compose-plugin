@@ -41,8 +41,6 @@ struct ComposeProcessIO: Sendable {
         let input = Pipe()
         let source = ComposeOSFile(fd: STDIN_FILENO)
         let destination = ComposeOSFile(fd: input.fileHandleForWriting.fileDescriptor)
-        // A guest can close stdin while the host is still writing.
-        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
         let flags = try source.makeNonBlocking()
         do {
             try console?.setraw()
@@ -50,6 +48,9 @@ struct ComposeProcessIO: Sendable {
             _ = fcntl(STDIN_FILENO, F_SETFL, flags)
             throw error
         }
+        // Treat broken pipes as write errors in this CLI process. Setting
+        // F_SETNOSIGPIPE on inherited output would affect the parent too.
+        signal(SIGPIPE, SIG_IGN)
         FileHandle.standardInput.readabilityHandler = { handle in
             withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Int(getpagesize())) { buffer in
                 streamStdin(from: source, to: destination, buffer: buffer) {
@@ -73,8 +74,6 @@ struct ComposeProcessIO: Sendable {
         rewriter: ComposeHelpOutput.Rewriter?,
         completion: AsyncStream<Void>.Continuation
     ) -> Pipe {
-        // Turn a downstream close into EPIPE without changing the process signal handler.
-        _ = fcntl(destination.fileDescriptor, F_SETNOSIGPIPE, 1)
         let pipe = Pipe()
         pipe.fileHandleForReading.readabilityHandler = { handle in
             let data = handle.availableData
