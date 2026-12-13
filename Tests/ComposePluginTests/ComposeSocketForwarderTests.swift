@@ -371,6 +371,25 @@ struct ComposeSocketForwarderTests {
 
     // MARK: Relay termination
 
+    /// Releases the guest and joins the relay before the fixture closes its descriptors.
+    private static func checkRelay(
+        _ relay: Task<Void, Never>, process: ScriptedClientProcess, check: () async throws -> Void
+    ) async throws {
+        var failure: (any Error)?
+        do {
+            try await check()
+        } catch {
+            failure = error
+        }
+        // A cancelled test must still give the relay time to release its writers.
+        let joined = await Task {
+            await process.exit()
+            return await ComposeGuestBridge.completes(relay, within: .seconds(2))
+        }.value
+        #expect(joined)
+        if let failure { throw failure }
+    }
+
     @Test
     func guestOutputEOFAllowsADelayedExitWithALiveClient() async throws {
         let (connection, client) = try Self.connectionPair()
@@ -389,14 +408,14 @@ struct ComposeSocketForwarderTests {
                 log: Logger(label: "test.relay")
             )
         }
-        try await waitUntil {
-            var byte: UInt8 = 0
-            return recv(client, &byte, 1, MSG_DONTWAIT) == 0
+        try await Self.checkRelay(relay, process: process) {
+            try await waitUntil {
+                var byte: UInt8 = 0
+                return recv(client, &byte, 1, MSG_DONTWAIT) == 0
+            }
+            // Leave the peer connected across several disconnect checks.
+            try await Task.sleep(for: .milliseconds(50))
         }
-        // Leave the peer connected across several disconnect checks.
-        try await Task.sleep(for: .milliseconds(50))
-        await process.exit()
-        await relay.value
         #expect(await process.signals.isEmpty)
     }
 
@@ -409,6 +428,7 @@ struct ComposeSocketForwarderTests {
             close(client)
             close(input[0])
         }
+        _ = fcntl(input[1], F_SETNOSIGPIPE, 1)
         _ = try ComposeOSFile(fd: input[1]).makeNonBlocking()
         let buffer = [UInt8](repeating: 1, count: 4096)
         while write(input[1], buffer, buffer.count) > 0 {}
@@ -420,16 +440,14 @@ struct ComposeSocketForwarderTests {
                 connection, process: process, input: input[1], output: output[0], log: Logger(label: "test.relay")
             )
         }
-        try await waitUntil {
-            var byte: UInt8 = 0
-            return recv(connection, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN
+        try await Self.checkRelay(relay, process: process) {
+            try await waitUntil {
+                var byte: UInt8 = 0
+                return recv(connection, &byte, 1, MSG_PEEK | MSG_DONTWAIT) < 0 && errno == EAGAIN
+            }
         }
-        await process.exit()
-        try #require(await ComposeGuestBridge.completes(relay, within: .seconds(2)))
         // The full pipe must have lost its writer before the guest starts reading.
-        var descriptor = pollfd(fd: input[0], events: Int16(POLLIN), revents: 0)
-        #expect(poll(&descriptor, 1, 0) == 1)
-        #expect(descriptor.revents & Int16(POLLHUP) != 0)
+        #expect(pipePeerClosed(input[0], events: POLLIN))
     }
 
     @Test(arguments: [nil, SIGTERM] as [Int32?], [true, false])
@@ -455,9 +473,7 @@ struct ComposeSocketForwarderTests {
         try #require(returned)
         if clientDisconnected {
             // A pending guest write must no longer have a reader after drain.
-            var descriptor = pollfd(fd: output[1], events: Int16(POLLOUT), revents: 0)
-            #expect(poll(&descriptor, 1, 0) == 1)
-            #expect(descriptor.revents & Int16(POLLERR | POLLHUP) != 0)
+            #expect(pipePeerClosed(output[1], events: POLLOUT))
         }
         #expect(await process.signals == (exitOn == nil ? [SIGTERM, SIGKILL] : [SIGTERM]))
     }
