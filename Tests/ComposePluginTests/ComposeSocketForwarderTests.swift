@@ -560,6 +560,7 @@ struct ComposeSocketForwarderTests {
         #expect(!tracker.opened())
         #expect(finished.count == 0)
         tracker.closed()
+        #expect(finished.count == 1)
         tracker.drain()
         #expect(finished.count == 1)
     }
