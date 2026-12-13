@@ -111,8 +111,7 @@ package struct ComposeCommand: AsyncParsableCommand {
 
     /// Publishes the host endpoint without booting the guest.
     ///
-    /// The endpoint is also printed on failure so a shell profile can export it for
-    /// a later retry.
+    /// Startup failures also print the endpoint. Callers must check the exit status.
     ///
     /// - Throws: A launcher error if the socket could not be started.
     private static func publishSocket() throws -> String {

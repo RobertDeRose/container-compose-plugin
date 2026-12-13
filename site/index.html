@@ -115,7 +115,8 @@ compose exec db psql</code></pre>
       <article class="lead">
         <h3>A Docker socket for your other tools</h3>
         <p>Point the <code>docker</code> CLI, your IDE, or Testcontainers at the Docker Engine inside the machine. Looking up the socket leaves a stopped machine asleep. The first Docker request wakes it.</p>
-        <pre><code>export DOCKER_HOST=<wbr><span class="nowrap">"$(compose --socket-path)"</span></code></pre>
+        <pre><code>compose_socket="$(compose --socket-path)" &amp;&amp;
+    export DOCKER_HOST="$compose_socket"</code></pre>
       </article>
     </div>
 
@@ -431,8 +432,9 @@ volumes:
         <h3 class="no-js">Other</h3>
         <p>Anything that speaks the Docker API can manage your Compose projects, through the Docker socket the plugin provides.</p>
         <p><strong>Apps on your Mac</strong>, such as the <code>docker</code> CLI, lazydocker, VS Code’s Container Tools, JetBrains IDEs, and Testcontainers, connect through <code>DOCKER_HOST</code>. Add this to your shell profile:</p>
-        <pre class="block"><button type="button" class="copy">Copy</button><code>export DOCKER_HOST="$(compose --socket-path)"</code></pre>
-        <p>For an app that has its own Docker connection setting, paste the address <code>compose --socket-path</code> prints. Check that the command succeeds. A launch failure can still print the address. Forwarded commands and <code>--socket-path</code> start the forwarder. Help, version, completion and installation queries skip it.</p>
+        <pre class="block"><button type="button" class="copy">Copy</button><code>compose_socket="$(compose --socket-path)" &amp;&amp;
+    export DOCKER_HOST="$compose_socket"</code></pre>
+        <p>The launcher can print an address even on failure. The example leaves <code>DOCKER_HOST</code> unchanged if startup fails. For an app with its own Docker connection setting, paste the address only if <code>compose --socket-path</code> succeeds. Forwarded commands and <code>--socket-path</code> start the forwarder. Help, version, completion and installation queries skip it.</p>
         <p><strong>Web dashboards</strong>, such as Portainer or the log viewer Dozzle, run like Arcane and Dockge above: mount <code>/var/run/docker.sock</code> in their <code>compose.yaml</code> and publish their port.</p>
       </div>
     </div>

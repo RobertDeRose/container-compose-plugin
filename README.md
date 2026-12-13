@@ -350,7 +350,8 @@ home directory:
 
 ```bash
 # ~/.zshrc
-export DOCKER_HOST="$(container compose --socket-path)"
+compose_socket="$(container compose --socket-path)" &&
+    export DOCKER_HOST="$compose_socket"
 ```
 
 `--socket-path` prints `unix://$HOME/.local/run/docker.socket`. The host
@@ -359,9 +360,10 @@ and starts or replaces a recognized forwarder as needed. It leaves an
 unrecognized listener alone. The background watcher checks machine state.
 None of these steps boots a stopped machine.
 
-Check the command's exit status before relying on the endpoint. A launcher
-failure can still print the URL. Top-level plugin help, version, completions
-and installation-path queries do not launch the forwarder.
+The launcher can print a URL even on failure. The example checks the exit
+status and leaves `DOCKER_HOST` unchanged if startup fails. Top-level plugin
+help, version, completions and installation-path queries do not launch the
+forwarder.
 
 The machine boots on the first Docker request, so idle shutdown still applies.
 If the machine cannot be prepared, clients receive a Docker API error that says
