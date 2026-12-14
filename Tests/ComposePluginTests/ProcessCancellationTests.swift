@@ -11,7 +11,7 @@ import Testing
 
 extension ComposeProcessIO {
     static var withoutStreams: Self {
-        Self(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: nil, inputFlags: nil)
+        Self(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: nil, restoreBlockingInput: false)
     }
 }
 
@@ -93,7 +93,7 @@ struct ProcessCancellationTests {
             try? parent.handle.close()
             try? console.handle.close()
         }
-        let io = ComposeProcessIO(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: console, inputFlags: nil)
+        let io = ComposeProcessIO(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: console, restoreBlockingInput: false)
         let process = BlockingStartProcess(stallOnResize: stallOn)
         let task = Task { try await io.handleProcess(process: process, log: Logger(label: "test.resize")) }
         defer { task.cancel() }

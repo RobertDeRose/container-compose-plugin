@@ -100,12 +100,12 @@ struct ComposeProcessLifecycleTests {
     func outputDrainsBothStreamsAndRewritesOnlyStdout() async throws {
         let stdout = Pipe()
         let stderr = Pipe()
-        let (drained, completion) = AsyncStream<Void>.makeStream()
+        let (drained, completion) = AsyncStream<ComposeProcessIO.OutputResult>.makeStream()
         let outputs = [
             ComposeProcessIO.output(to: stdout.fileHandleForWriting, rewriter: .init(), completion: completion),
             ComposeProcessIO.output(to: stderr.fileHandleForWriting, rewriter: nil, completion: completion),
         ]
-        let io = ComposeProcessIO(stdin: nil, outputs: outputs, drained: drained, console: nil, inputFlags: nil)
+        let io = ComposeProcessIO(stdin: nil, outputs: outputs, drained: drained, console: nil, restoreBlockingInput: false)
         for output in outputs {
             try output.fileHandleForWriting.write(contentsOf: Data("docker comp".utf8))
             try output.fileHandleForWriting.write(contentsOf: Data("ose\ndocker compose".utf8))
@@ -120,17 +120,53 @@ struct ComposeProcessLifecycleTests {
     }
 
     @Test
-    func failedHostWriteEndsTheOutputStream() async throws {
+    func failedHostWriteOverridesSuccessfulGuestExit() async throws {
         let destination = Pipe()
-        let (drained, completion) = AsyncStream<Void>.makeStream()
+        let diagnostics = Pipe()
+        let (drained, completion) = AsyncStream<ComposeProcessIO.OutputResult>.makeStream()
         // Writing to a read end fails without sending SIGPIPE to the test process.
         let output = ComposeProcessIO.output(to: destination.fileHandleForReading, rewriter: nil, completion: completion)
-        let io = ComposeProcessIO(stdin: nil, outputs: [output], drained: drained, console: nil, inputFlags: nil)
+        let stderr = ComposeProcessIO.output(to: diagnostics.fileHandleForWriting, rewriter: nil, completion: completion)
+        let io = ComposeProcessIO(stdin: nil, outputs: [output, stderr], drained: drained, console: nil, restoreBlockingInput: false)
         try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
-        try await io.waitForOutput()
-        #expect(pipePeerClosed(output.fileHandleForWriting.fileDescriptor, events: POLLOUT))
+        try await waitUntil { pipePeerClosed(output.fileHandleForWriting.fileDescriptor, events: POLLOUT) }
+        try stderr.fileHandleForWriting.write(contentsOf: Data("diagnostic".utf8))
+        try stderr.fileHandleForWriting.close()
+        let process = MockClientProcess()
+        do {
+            _ = try await io.handleProcess(process: process, log: Logger(label: "test.output"))
+            Issue.record("A failed host write was reported as success")
+        } catch {
+            let failure = error as NSError
+            #expect(failure.domain == NSPOSIXErrorDomain)
+            #expect(failure.code == EBADF)
+        }
+        #expect(await process.recordedSignals().isEmpty)
         try io.close()
         try output.fileHandleForWriting.close()
+        try diagnostics.fileHandleForWriting.close()
+        #expect(try diagnostics.fileHandleForReading.readToEnd() == Data("diagnostic".utf8))
+    }
+
+    @Test
+    func closingInputPreservesLauncherFlagChanges() async {
+        await #expect(processExitsWith: .success) {
+            // The launcher retains a descriptor sharing the command's stdin flags.
+            guard let file = tmpfile() else { exit(1) }
+            defer { fclose(file) }
+            let retained = fileno(file)
+            guard dup2(retained, STDIN_FILENO) >= 0 else { exit(1) }
+            for initial in [Int32(0), O_NONBLOCK] {
+                guard fcntl(retained, F_SETFL, initial) == 0 else { exit(1) }
+                let io = try ComposeProcessIO.create(tty: false)
+                guard fcntl(retained, F_GETFL) & O_NONBLOCK != 0 else { exit(1) }
+                // Clear a pre-existing nonblocking bit while changing append mode.
+                let requested = O_APPEND | (initial == 0 ? O_NONBLOCK : 0)
+                guard fcntl(retained, F_SETFL, requested) == 0 else { exit(1) }
+                try io.close()
+                guard fcntl(retained, F_GETFL) & (O_NONBLOCK | O_APPEND) == O_APPEND else { exit(1) }
+            }
+        }
     }
 
     @Test

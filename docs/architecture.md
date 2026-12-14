@@ -141,10 +141,14 @@ The caller chooses the process lifetime.
 - **Forwarded commands** have no execution deadline. `ComposeProcessIO`
   handles terminal resizing separately so a pending resize cannot delay
   signal forwarding or the guest exit wait. After exit it cancels pending
-  resizes and drains output. The CLI ignores SIGPIPE locally so it can handle
-  a broken pipeline without changing the parent's pipe settings. It closes the
-  corresponding guest stream to wake the writer. Cancellation or a failed
-  start or wait triggers `ProcessCancellationController`. The caller waits
+  resizes and drains output. The CLI ignores SIGPIPE in its own process and
+  treats a downstream reader closing early as a normal end of that stream.
+  Other host write errors fail the command even when the guest exits
+  successfully. A failed write closes the corresponding guest stream to
+  wake its writer while the other stream drains. The CLI clears nonblocking
+  mode on stdin only if it enabled it, preserving other flags shared with
+  the launcher. Cancellation or a failed start or wait triggers
+  `ProcessCancellationController`. The caller waits
   for SIGTERM, a two-second grace period and SIGKILL unless exit is confirmed.
   Each signal request has a five-second reply deadline. Only a successful
   process wait confirms exit.

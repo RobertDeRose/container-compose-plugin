@@ -25,11 +25,13 @@ import Logging
 
 /// Connects the host terminal or pipeline to a single forwarded Compose command.
 struct ComposeProcessIO: Sendable {
+    typealias OutputResult = Result<Void, any Error>
+
     let stdin: Pipe?
     let outputs: [Pipe]
-    let drained: AsyncStream<Void>
+    let drained: AsyncStream<OutputResult>
     let console: Terminal?
-    let inputFlags: Int32?
+    let restoreBlockingInput: Bool
 
     /// The process client consumes and closes these guest ends during transfer.
     var stdio: [FileHandle?] {
@@ -41,11 +43,11 @@ struct ComposeProcessIO: Sendable {
         let input = Pipe()
         let source = ComposeOSFile(fd: STDIN_FILENO)
         let destination = ComposeOSFile(fd: input.fileHandleForWriting.fileDescriptor)
-        let flags = try source.makeNonBlocking()
+        let restoreBlockingInput = try source.makeNonBlocking()
         do {
             try console?.setraw()
         } catch {
-            _ = fcntl(STDIN_FILENO, F_SETFL, flags)
+            if restoreBlockingInput { source.restoreBlockingMode() }
             throw error
         }
         // Treat broken pipes as write errors in this CLI process. Setting
@@ -60,19 +62,19 @@ struct ComposeProcessIO: Sendable {
             }
         }
 
-        let (drained, completion) = AsyncStream<Void>.makeStream()
+        let (drained, completion) = AsyncStream<OutputResult>.makeStream()
         var outputs = [output(to: .standardOutput, rewriter: stdoutRewriter, completion: completion)]
         if !tty {
             outputs.append(output(to: .standardError, rewriter: nil, completion: completion))
         }
-        return Self(stdin: input, outputs: outputs, drained: drained, console: console, inputFlags: flags)
+        return Self(stdin: input, outputs: outputs, drained: drained, console: console, restoreBlockingInput: restoreBlockingInput)
     }
 
     /// Copies a guest output stream and reports EOF or a failed host write once.
     static func output(
         to destination: FileHandle,
         rewriter: ComposeHelpOutput.Rewriter?,
-        completion: AsyncStream<Void>.Continuation
+        completion: AsyncStream<OutputResult>.Continuation
     ) -> Pipe {
         let pipe = Pipe()
         pipe.fileHandleForReading.readabilityHandler = { handle in
@@ -83,11 +85,18 @@ struct ComposeProcessIO: Sendable {
                 guard data.isEmpty else { return }
                 handle.readabilityHandler = nil
             } catch {
-                // An early downstream close must also wake a blocked guest writer.
+                // Wake a blocked guest writer even if the host cannot save its output.
                 handle.readabilityHandler = nil
                 try? handle.close()
+                // FileHandle wraps POSIX errors. Only EPIPE is a normal early close.
+                let failure = error as NSError
+                let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
+                if cause.domain != NSPOSIXErrorDomain || cause.code != EPIPE {
+                    completion.yield(.failure(cause))
+                    return
+                }
             }
-            completion.yield()
+            completion.yield(.success(()))
         }
         return pipe
     }
@@ -172,9 +181,9 @@ struct ComposeProcessIO: Sendable {
     }
 
     func close() throws {
-        if let inputFlags {
+        if stdin != nil {
             FileHandle.standardInput.readabilityHandler = nil
-            _ = fcntl(STDIN_FILENO, F_SETFL, inputFlags)
+            if restoreBlockingInput { ComposeOSFile(fd: STDIN_FILENO).restoreBlockingMode() }
         }
         for output in outputs { output.fileHandleForReading.readabilityHandler = nil }
         try console?.reset()
@@ -183,7 +192,14 @@ struct ComposeProcessIO: Sendable {
     func waitForOutput() async throws {
         guard !outputs.isEmpty else { return }
         try await Timeout.run(seconds: 3) {
-            for await _ in drained.prefix(outputs.count) {}
+            // Let the other stream finish so a failed write does not cut off diagnostics.
+            var firstFailure: (any Error)?
+            for await result in drained.prefix(outputs.count) {
+                if case .failure(let error) = result, firstFailure == nil {
+                    firstFailure = error
+                }
+            }
+            if let firstFailure { throw firstFailure }
         }
     }
 
@@ -236,16 +252,25 @@ struct ComposeOSFile: Sendable {
         self.fd = fd
     }
 
-    func makeNonBlocking() throws -> Int32 {
+    /// Returns whether this call enabled nonblocking I/O.
+    func makeNonBlocking() throws -> Bool {
         let flags = fcntl(fd, F_GETFL)
         guard flags != -1 else {
             throw POSIXError.fromErrno()
         }
 
+        guard flags & O_NONBLOCK == 0 else { return false }
         if fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 {
             throw POSIXError.fromErrno()
         }
-        return flags
+        return true
+    }
+
+    /// Preserve any other flags changed by a launcher sharing this descriptor.
+    func restoreBlockingMode() {
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1 else { return }
+        _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
     }
 
     func write(_ buffer: UnsafeMutableBufferPointer<UInt8>) -> (wrote: Int, action: IOAction) {
