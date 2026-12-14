@@ -147,9 +147,13 @@ The caller chooses the process lifetime.
   treats a downstream reader closing early as a normal end of that stream.
   Other host write errors fail the command even when the guest exits
   successfully. A failed write closes the corresponding guest stream to
-  wake its writer while the other stream drains. The CLI clears nonblocking
-  mode on stdin only if it enabled it, preserving other flags shared with
-  the launcher. Cancellation or a failed start or wait triggers
+  wake its writer while the other stream drains.
+
+  A dedicated thread copies stdin with the same interruptible poll loop as
+  the relays. Cleanup wakes and joins it even if the guest input pipe is
+  full. Only then does the CLI undo nonblocking mode if it enabled it,
+  preserving other flags shared with the launcher.
+  Cancellation or a failed start or wait triggers
   `ProcessCancellationController`. The caller waits
   for SIGTERM, a two-second grace period and SIGKILL unless exit is confirmed.
   Each signal request has a five-second reply deadline. Only a successful

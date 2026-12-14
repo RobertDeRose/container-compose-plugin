@@ -117,7 +117,7 @@ struct ComposeProcessLifecycleTests {
             ComposeProcessIO.output(to: stdout.fileHandleForWriting, rewriter: .init(), completion: completion),
             ComposeProcessIO.output(to: stderr.fileHandleForWriting, rewriter: nil, completion: completion),
         ]
-        let io = ComposeProcessIO(stdin: nil, outputs: outputs, drained: drained, console: nil, restoreBlockingInput: false)
+        let io = ComposeProcessIO(stdin: nil, outputs: outputs, drained: drained, console: nil)
         for output in outputs {
             try output.fileHandleForWriting.write(contentsOf: Data("docker comp".utf8))
             try output.fileHandleForWriting.write(contentsOf: Data("ose\ndocker compose".utf8))
@@ -139,7 +139,7 @@ struct ComposeProcessLifecycleTests {
         // Writing to a read end fails without sending SIGPIPE to the test process.
         let output = ComposeProcessIO.output(to: destination.fileHandleForReading, rewriter: nil, completion: completion)
         let stderr = ComposeProcessIO.output(to: diagnostics.fileHandleForWriting, rewriter: nil, completion: completion)
-        let io = ComposeProcessIO(stdin: nil, outputs: [output, stderr], drained: drained, console: nil, restoreBlockingInput: false)
+        let io = ComposeProcessIO(stdin: nil, outputs: [output, stderr], drained: drained, console: nil)
         try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
         try #require(await waitForPipePeerClosure(output.fileHandleForWriting.fileDescriptor, events: POLLOUT))
         try stderr.fileHandleForWriting.write(contentsOf: Data("diagnostic".utf8))
@@ -158,6 +158,47 @@ struct ComposeProcessLifecycleTests {
         try output.fileHandleForWriting.close()
         try diagnostics.fileHandleForWriting.close()
         #expect(try diagnostics.fileHandleForReading.readToEnd() == Data("diagnostic".utf8))
+    }
+
+    @Test
+    func closingInputStopsABlockedWriterBeforeRestoringStdin() async {
+        await #expect(processExitsWith: .success) {
+            let host = Pipe()
+            guard dup2(host.fileHandleForReading.fileDescriptor, STDIN_FILENO) >= 0 else { exit(1) }
+            let io = try ComposeProcessIO.create(tty: false)
+            guard let guest = io.stdin?.pipe else { exit(1) }
+            let sender = host.fileHandleForWriting.fileDescriptor
+            _ = try ComposeOSFile(fd: sender).makeNonBlocking()
+            let bytes = [UInt8](repeating: 1, count: 4096)
+            // Hold the guest reader open without consuming any data.
+            try await waitUntil {
+                let count = write(sender, bytes, bytes.count)
+                guard count < 0, errno == EAGAIN else { return false }
+                var writer = pollfd(fd: guest.fileHandleForWriting.fileDescriptor, events: Int16(POLLOUT), revents: 0)
+                return poll(&writer, 1, 0) == 0
+            }
+            try io.close()
+            guard fcntl(STDIN_FILENO, F_GETFL) & O_NONBLOCK == 0,
+                await waitForPipePeerClosure(guest.fileHandleForReading.fileDescriptor, events: POLLIN)
+            else { exit(1) }
+        }
+    }
+
+    @Test
+    func pipedInputForwardsTheLastBytesAndEOF() async {
+        await #expect(processExitsWith: .success) {
+            let host = Pipe()
+            let payload = Data("last line".utf8)
+            try host.fileHandleForWriting.write(contentsOf: payload)
+            try host.fileHandleForWriting.close()
+            guard dup2(host.fileHandleForReading.fileDescriptor, STDIN_FILENO) >= 0 else { exit(1) }
+            let io = try ComposeProcessIO.create(tty: false)
+            defer { try? io.close() }
+            guard let guest = io.stdin?.pipe.fileHandleForReading,
+                await waitForPipePeerClosure(guest.fileDescriptor, events: POLLIN),
+                try guest.readToEnd() == payload
+            else { exit(1) }
+        }
     }
 
     @Test

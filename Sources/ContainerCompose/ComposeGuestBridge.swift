@@ -99,12 +99,12 @@ enum ComposeGuestBridge {
             }
         }
         let clientToGuest = Task {
-            let result = await onThread { pump(from: connection, to: input, wake: wakeReader) }
+            let result = await onThread { ComposeOSFile.pump(from: connection, to: input, wake: wakeReader) }
             _ = close(input)
             if result == .readFailed { end.yield(.disconnected) }
         }
         let guestToClient = Task {
-            let result = await onThread { pump(from: output, to: connection, wake: wakeReader) }
+            let result = await onThread { ComposeOSFile.pump(from: output, to: connection, wake: wakeReader) }
             end.yield(result == .endOfInput ? .outputEnded : .disconnected)
         }
         // A quiet Docker event stream may never write to a disconnected client.
@@ -152,54 +152,6 @@ enum ComposeGuestBridge {
         _ = shutdown(connection, SHUT_RDWR)
         await clientToGuest.value
         await guestToClient.value
-    }
-
-    enum PumpEnd: Equatable {
-        case endOfInput
-        case readFailed
-        case writeFailed
-        case cancelled
-    }
-
-    /// Copies bytes until EOF, an I/O error or closure of the wake pipe.
-    ///
-    /// Interruptible copies require nonblocking descriptors. Omit the wake
-    /// pipe only for blocking copies.
-    static func pump(from source: Int32, to destination: Int32, wake: Int32 = -1) -> PumpEnd {
-        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
-        while true {
-            guard ready(source, for: POLLIN, wake: wake) else { return .cancelled }
-            let count = buffer.withUnsafeMutableBytes { read(source, $0.baseAddress, $0.count) }
-            if count == 0 { return .endOfInput }
-            if count < 0 {
-                if errno == EINTR || (wake >= 0 && errno == EAGAIN) { continue }
-                return .readFailed
-            }
-            var offset = 0
-            while offset < count {
-                guard ready(destination, for: POLLOUT, wake: wake) else { return .cancelled }
-                let written = buffer.withUnsafeBytes { bytes -> Int in
-                    guard let base = bytes.baseAddress else { return -1 }
-                    return write(destination, base + offset, count - offset)
-                }
-                if written < 0, errno == EINTR || (wake >= 0 && errno == EAGAIN) { continue }
-                guard written > 0 else { return .writeFailed }
-                offset += written
-            }
-        }
-    }
-
-    private static func ready(_ fd: Int32, for event: Int32, wake: Int32) -> Bool {
-        guard wake >= 0 else { return true }
-        var descriptors = [
-            pollfd(fd: fd, events: Int16(event), revents: 0),
-            pollfd(fd: wake, events: Int16(POLLIN), revents: 0),
-        ]
-        while true {
-            let count = poll(&descriptors, 2, -1)
-            if count < 0, errno == EINTR { continue }
-            return count > 0 && descriptors[1].revents == 0
-        }
     }
 
     /// Waits for `task` for at most `timeout`, and returns whether it finished.

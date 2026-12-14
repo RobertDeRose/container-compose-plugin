@@ -27,47 +27,27 @@ import Logging
 struct ComposeProcessIO: Sendable {
     typealias OutputResult = Result<Void, any Error>
 
-    let stdin: Pipe?
+    let stdin: Input?
     let outputs: [Pipe]
     let drained: AsyncStream<OutputResult>
     let console: Terminal?
-    let restoreBlockingInput: Bool
 
     /// The process client consumes and closes these guest ends during transfer.
     var stdio: [FileHandle?] {
-        [stdin?.fileHandleForReading] + outputs.map { $0.fileHandleForWriting }
+        [stdin?.pipe.fileHandleForReading] + outputs.map { $0.fileHandleForWriting }
     }
 
     static func create(tty: Bool, stdoutRewriter: ComposeHelpOutput.Rewriter? = nil) throws -> Self {
         let console = tty ? try Terminal(descriptor: STDIN_FILENO) : nil
-        let input = Pipe()
-        let source = ComposeOSFile(fd: STDIN_FILENO)
-        let destination = ComposeOSFile(fd: input.fileHandleForWriting.fileDescriptor)
-        let restoreBlockingInput = try source.makeNonBlocking()
-        do {
-            try console?.setraw()
-        } catch {
-            if restoreBlockingInput { source.restoreBlockingMode() }
-            throw error
-        }
-        // Treat broken pipes as write errors in this CLI process. Setting
-        // F_SETNOSIGPIPE on inherited output would affect the parent too.
+        // Ignore SIGPIPE locally so inherited output flags stay unchanged.
         signal(SIGPIPE, SIG_IGN)
-        FileHandle.standardInput.readabilityHandler = { handle in
-            withUnsafeTemporaryAllocation(of: UInt8.self, capacity: Int(getpagesize())) { buffer in
-                streamStdin(from: source, to: destination, buffer: buffer) {
-                    handle.readabilityHandler = nil
-                    try? input.fileHandleForWriting.close()
-                }
-            }
-        }
-
+        let input = try Input(console: console)
         let (drained, completion) = AsyncStream<OutputResult>.makeStream()
         var outputs = [output(to: .standardOutput, rewriter: stdoutRewriter, completion: completion)]
         if !tty {
             outputs.append(output(to: .standardError, rewriter: nil, completion: completion))
         }
-        return Self(stdin: input, outputs: outputs, drained: drained, console: console, restoreBlockingInput: restoreBlockingInput)
+        return Self(stdin: input, outputs: outputs, drained: drained, console: console)
     }
 
     /// Copies a guest output stream and reports EOF or a failed host write once.
@@ -192,10 +172,7 @@ struct ComposeProcessIO: Sendable {
     }
 
     func close() throws {
-        if stdin != nil {
-            FileHandle.standardInput.readabilityHandler = nil
-            if restoreBlockingInput { ComposeOSFile(fd: STDIN_FILENO).restoreBlockingMode() }
-        }
+        stdin?.close()
         for output in outputs { output.fileHandleForReading.readabilityHandler = nil }
         try console?.reset()
     }
@@ -213,136 +190,41 @@ struct ComposeProcessIO: Sendable {
             if let firstFailure { throw firstFailure }
         }
     }
-
-    static func streamStdin(
-        from: ComposeOSFile,
-        to: ComposeOSFile,
-        buffer: UnsafeMutableBufferPointer<UInt8>,
-        onErrorOrEOF: () -> Void,
-    ) {
-        while true {
-            let (bytesRead, action) = from.read(buffer)
-            if bytesRead > 0 {
-                let view = UnsafeMutableBufferPointer(
-                    start: buffer.baseAddress,
-                    count: bytesRead
-                )
-
-                let (bytesWritten, _) = to.write(view)
-                if bytesWritten != bytesRead {
-                    onErrorOrEOF()
-                    return
-                }
-            }
-
-            switch action {
-            case .error(_), .eof, .brokenPipe:
-                onErrorOrEOF()
-                return
-            case .again:
-                return
-            case .success:
-                break
-            }
-        }
-    }
 }
 
-struct ComposeOSFile: Sendable {
-    private let fd: Int32
+extension ComposeProcessIO {
+    /// Copies stdin on a dedicated thread until EOF or an explicit stop.
+    struct Input: Sendable {
+        let pipe = Pipe()
+        private let wake = Pipe()
+        private let finished = DispatchGroup()
+        private let restoreBlocking: Bool
 
-    enum IOAction: Equatable {
-        case eof
-        case again
-        case success
-        case brokenPipe
-        case error(_ errno: Int32)
-    }
+        init(console: Terminal?) throws {
+            _ = try ComposeOSFile(fd: pipe.fileHandleForWriting.fileDescriptor).makeNonBlocking()
+            let source = ComposeOSFile(fd: STDIN_FILENO)
+            restoreBlocking = try source.makeNonBlocking()
+            do {
+                try console?.setraw()
+            } catch {
+                if restoreBlocking { source.restoreBlockingMode() }
+                throw error
+            }
 
-    init(fd: Int32) {
-        self.fd = fd
-    }
-
-    /// Returns whether this call enabled nonblocking I/O.
-    func makeNonBlocking() throws -> Bool {
-        let flags = fcntl(fd, F_GETFL)
-        guard flags != -1 else {
-            throw POSIXError.fromErrno()
+            finished.enter()
+            Thread.detachNewThread { [pipe, wake, finished] in
+                let writer = pipe.fileHandleForWriting
+                _ = ComposeOSFile.pump(from: STDIN_FILENO, to: writer.fileDescriptor, wake: wake.fileHandleForReading.fileDescriptor)
+                try? writer.close()
+                finished.leave()
+            }
         }
 
-        guard flags & O_NONBLOCK == 0 else { return false }
-        if fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 {
-            throw POSIXError.fromErrno()
-        }
-        return true
-    }
-
-    /// Preserve any other flags changed by a launcher sharing this descriptor.
-    func restoreBlockingMode() {
-        let flags = fcntl(fd, F_GETFL)
-        guard flags != -1 else { return }
-        _ = fcntl(fd, F_SETFL, flags & ~O_NONBLOCK)
-    }
-
-    func write(_ buffer: UnsafeMutableBufferPointer<UInt8>) -> (wrote: Int, action: IOAction) {
-        guard !buffer.isEmpty, let base = buffer.baseAddress else {
-            return (0, .success)
-        }
-
-        var bytesWrote: Int = 0
-        while true {
-            let n = Darwin.write(
-                self.fd,
-                base.advanced(by: bytesWrote),
-                buffer.count - bytesWrote
-            )
-            if n == -1 {
-                if errno == EAGAIN || errno == EIO {
-                    return (bytesWrote, .again)
-                }
-                return (bytesWrote, .error(errno))
-            }
-
-            if n == 0 {
-                return (bytesWrote, .brokenPipe)
-            }
-
-            bytesWrote += n
-            if bytesWrote < buffer.count {
-                continue
-            }
-            return (bytesWrote, .success)
-        }
-    }
-
-    func read(_ buffer: UnsafeMutableBufferPointer<UInt8>) -> (read: Int, action: IOAction) {
-        guard !buffer.isEmpty, let base = buffer.baseAddress else {
-            return (0, .success)
-        }
-
-        var bytesRead: Int = 0
-        while true {
-            let n = Darwin.read(
-                self.fd,
-                base.advanced(by: bytesRead),
-                buffer.count - bytesRead
-            )
-            if n == -1 {
-                if errno == EAGAIN || errno == EIO {
-                    return (bytesRead, .again)
-                }
-                return (bytesRead, .error(errno))
-            }
-
-            if n == 0 {
-                return (bytesRead, .eof)
-            }
-
-            bytesRead += n
-            if bytesRead < buffer.count {
-                continue
-            }
-            return (bytesRead, .success)
+        /// Wake either poll and join the worker before changing shared stdin flags.
+        func close() {
+            try? wake.fileHandleForWriting.close()
+            finished.wait()
+            if restoreBlocking { ComposeOSFile(fd: STDIN_FILENO).restoreBlockingMode() }
         }
     }
 }

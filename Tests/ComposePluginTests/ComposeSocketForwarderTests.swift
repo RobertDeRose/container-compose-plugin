@@ -252,7 +252,7 @@ struct ComposeSocketForwarderTests {
         #expect(write(source[1], payload, payload.count) == payload.count)
         close(source[1])
 
-        #expect(ComposeGuestBridge.pump(from: source[0], to: destination[1]) == .endOfInput)
+        #expect(ComposeOSFile.pump(from: source[0], to: destination[1]) == .endOfInput)
         var received = [UInt8](repeating: 0, count: payload.count + 1)
         #expect(read(destination[0], &received, received.count) == payload.count)
         #expect(Array(received.prefix(payload.count)) == payload)
@@ -277,7 +277,7 @@ struct ComposeSocketForwarderTests {
         #expect(write(source[1], "x", 1) == 1)
         close(source[1])
 
-        #expect(ComposeGuestBridge.pump(from: source[0], to: destination) == .writeFailed)
+        #expect(ComposeOSFile.pump(from: source[0], to: destination) == .writeFailed)
     }
 
     /// Verifies that the retained pipe end can send bytes to the transferred read end.
