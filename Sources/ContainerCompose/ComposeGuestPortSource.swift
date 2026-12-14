@@ -155,13 +155,25 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         report: @escaping @Sendable ([UInt16: String]) async -> Void
     ) async -> ComposePortForwarder.WatchOutcome {
         guard !lock.withLock({ stopped }) else { return .stopped }
-        let guest: ComposePipedProcess
         do {
-            guest = try await ComposePipedProcess.start(containerID: containerID, configuration: Self.watchConfiguration, log: log)
+            let guest = try await ComposePipedProcess.create(containerID: containerID, configuration: Self.watchConfiguration)
+            return try await startAndFollow(guest, report: report)
         } catch {
             log.debug("Cannot start the published port watcher", metadata: ["error": "\(error)"])
             return .notStarted
         }
+    }
+
+    /// Shutdown during creation leaves a process that has never run and needs no signal.
+    func startAndFollow(
+        _ guest: ComposePipedProcess,
+        report: @escaping @Sendable ([UInt16: String]) async -> Void
+    ) async throws -> ComposePortForwarder.WatchOutcome {
+        guard !lock.withLock({ stopped }) else {
+            guest.closePipes()
+            return .stopped
+        }
+        try await guest.start(log: log)
         return await follow(process: guest.process, reader: guest.output, lifeline: guest.input, report: report)
     }
 

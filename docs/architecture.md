@@ -260,8 +260,10 @@ Listeners stay open until three checks in a row fail or the machine is known
 to be stopped, so a transient error never drops working forwards. Shutdown
 wakes the watcher even while it is reporting normally. The forwarder closes
 the watcher's stdin before requesting SIGKILL so EOF can stop the watcher
-if the signal fails. If startup finishes after shutdown, the forwarder
-closes both pipes without accepting any reports.
+if the signal fails. If shutdown arrives during process creation, the
+forwarder closes both pipes and skips startup. If the start request is
+already in flight, the forwarder closes both pipes when it returns and
+requests termination without accepting any reports.
 
 Binding rules:
 

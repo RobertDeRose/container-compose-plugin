@@ -399,6 +399,25 @@ struct ComposePortForwarderTests {
 
     // MARK: Watcher outcomes
 
+    @Test
+    func shutdownDuringCreationSkipsWatcherStart() async throws {
+        let source = ComposeGuestPortSource(log: Logger(label: "test.watcher"))
+        let input = try ComposeRelayPipe()
+        let output = try ComposeRelayPipe()
+        let guestInput = input.takeReadEnd()
+        let guestOutput = output.takeWriteEnd()
+        let process = ScriptedClientProcess()
+        // Model a creation reply arriving after the forwarder began draining.
+        source.stopWatching()
+        let guest = ComposePipedProcess(process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
+        let outcome = try await source.startAndFollow(guest) { _ in Issue.record("Unexpected watcher report") }
+        #expect(outcome == .stopped)
+        #expect(await !process.started)
+        #expect(await process.signals.isEmpty)
+        #expect(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
+        #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
+    }
+
     @Test(arguments: [true, false])
     func shutdownClosesWatcherPipesEvenWhenKillFails(stopBeforeRegistration: Bool) async throws {
         let source = ComposeGuestPortSource(log: Logger(label: "test.watcher"))
@@ -639,6 +658,7 @@ private final class Reports: @unchecked Sendable {
 /// tests.
 actor ScriptedClientProcess: ClientProcess {
     nonisolated let id = "scripted"
+    private(set) var started = false
     private let exitOn: Int32?
     private let closingOnExit: Int32?
     private let waitFails: Bool
@@ -655,7 +675,7 @@ actor ScriptedClientProcess: ClientProcess {
         self.killFails = killFails
     }
 
-    func start() async throws {}
+    func start() async throws { started = true }
     func resize(_ size: Terminal.Size) async throws {}
 
     func kill(_ signal: Int32) async throws {

@@ -25,10 +25,9 @@ struct ComposeProcessLifecycleTests {
             #expect(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
             #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
         }
+        let guest = ComposePipedProcess(process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
         await #expect(throws: ContainerizationError.self) {
-            try await ComposePipedProcess.start(
-                process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd(), initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start")
-            )
+            try await guest.start(initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start"))
         }
         try #require(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
         #expect(try guestInput.readToEnd() == nil)
@@ -41,10 +40,8 @@ struct ComposeProcessLifecycleTests {
         let output = try ComposeRelayPipe()
         let guestInput = input.takeReadEnd()
         let guestOutput = output.takeWriteEnd()
-        let guest = try await ComposePipedProcess.start(
-            MockClientProcess(), input: input.takeOwnedEnd(), output: output.takeOwnedEnd(),
-            initialInput: relay ? ComposeGuestBridge.activationLine : nil, log: Logger(label: "test.start")
-        )
+        let guest = ComposePipedProcess(process: MockClientProcess(), input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
+        try await guest.start(initialInput: relay ? ComposeGuestBridge.activationLine : nil, log: Logger(label: "test.start"))
         defer { close(guest.output) }
         #expect(!pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
         #expect(!pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
@@ -63,9 +60,9 @@ struct ComposeProcessLifecycleTests {
         let process = MockClientProcess {
             #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
         }
+        let guest = ComposePipedProcess(process: process, input: writer, output: output.takeOwnedEnd())
         await #expect(throws: (any Error).self) {
-            try await ComposePipedProcess.start(
-                process, input: writer, output: output.takeOwnedEnd(), initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start"))
+            try await guest.start(initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start"))
         }
         #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
     }

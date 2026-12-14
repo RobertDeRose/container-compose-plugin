@@ -54,7 +54,8 @@ LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 swift test --filter captureEndsWithBothWri
 - Docker socket forwarding covers locking, replacement, probes, half-closes,
   delayed exit after output EOF, blocked pipe cleanup and draining.
 - Port forwarding covers discovery, backoff, failure counting, binding rules,
-  conflict detection, server-first replies and half-closed streams.
+  conflict detection, server-first replies, half-closed streams and watcher
+  shutdown during creation, startup and reporting.
 - Help rewriting, Bash command completion and shared Bash, Zsh and Fish suggestions.
 - Process lifecycle: signal translation and forwarding during stalled terminal
   resizes, withheld and late replies, failed waits with open pipes, broken
