@@ -9,6 +9,12 @@ import Testing
 
 @testable import ContainerCompose
 
+extension ComposeProcessIO {
+    static var withoutStreams: Self {
+        Self(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: nil)
+    }
+}
+
 @Suite("Process cancellation", .serialized)
 struct ProcessCancellationTests {
     @Test
@@ -51,35 +57,70 @@ struct ProcessCancellationTests {
     }
 
     @Test
-    func signalDuringStartupIsForwarded() async throws {
+    func cancellationDuringStartupReturnsAfterEscalation() async throws {
         let process = BlockingStartProcess()
-        let io = try ComposeProcessIO.create(tty: false, interactive: false, detach: true)
         let task = Task {
-            try await io.handleProcess(
-                process: process,
-                log: Logger(label: "process-signal-test")
-            )
+            try await ComposeProcessIO.withoutStreams.handleProcess(process: process, log: Logger(label: "test.startup"))
         }
-
-        for _ in 0..<20 where !(await process.startEntered) {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        guard await process.startEntered else {
-            task.cancel()
-            _ = try? await task.value
-            Issue.record("process startup did not begin")
-            return
-        }
-        raise(SIGUSR2)
-        await process.releaseStart()
-
-        for _ in 0..<20 where await process.recordedSignals().isEmpty {
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        let signals = await process.recordedSignals()
+        defer { task.cancel() }
+        try await waitUntil { await process.startEntered }
         task.cancel()
-        _ = try? await task.value
-        #expect(signals.first == SIGUSR2)
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
+    }
+
+    // Signals reach every handler in a process. Keep them out of concurrent suites.
+    @Test
+    func signalDuringStartupIsForwarded() async {
+        await #expect(processExitsWith: .success) {
+            let process = BlockingStartProcess()
+            let task = Task {
+                try await ComposeProcessIO.withoutStreams.handleProcess(process: process, log: Logger(label: "test.startup"))
+            }
+            defer { task.cancel() }
+            try await waitUntil { await process.startEntered }
+            kill(getpid(), SIGUSR2)
+            await process.releaseStart()
+            try await waitUntil { await process.recordedSignals() == [SIGUSR2] }
+            guard try await task.value == 0 else { exit(1) }
+        }
+    }
+
+    @Test
+    func stalledInitialResizeDoesNotBlockSignalsOrExit() async {
+        await #expect(processExitsWith: .success) {
+            try await ProcessCancellationTests.checkStalledResize(stallOn: 1)
+        }
+    }
+
+    @Test
+    func stalledWindowChangeDoesNotBlockSignalsOrExit() async {
+        await #expect(processExitsWith: .success) {
+            try await ProcessCancellationTests.checkStalledResize(stallOn: 2)
+        }
+    }
+
+    private static func checkStalledResize(stallOn: Int) async throws {
+        let (parent, console) = try Terminal.create()
+        defer {
+            try? parent.handle.close()
+            try? console.handle.close()
+        }
+        let io = ComposeProcessIO(stdin: nil, outputs: [], drained: AsyncStream { $0.finish() }, console: console)
+        let process = BlockingStartProcess(stallOnResize: stallOn)
+        let task = Task { try await io.handleProcess(process: process, log: Logger(label: "test.resize")) }
+        defer { task.cancel() }
+        try await waitUntil { await process.startEntered }
+        await process.releaseStart()
+        try await waitUntil { await process.resizeCount == 1 }
+        if stallOn == 2 {
+            kill(getpid(), SIGWINCH)
+            try await waitUntil { await process.resizeCount == 2 }
+        }
+        try await waitUntil { await process.waitEntered }
+        kill(getpid(), SIGUSR2)
+        try await waitUntil { await process.recordedSignals() == [SIGUSR2] }
+        guard try await task.value == 0, await process.resizeCancelled else { exit(1) }
     }
 }
 
@@ -102,11 +143,19 @@ private actor CancellationTestProcess: ClientProcess {
 
 private actor BlockingStartProcess: ClientProcess {
     nonisolated let id = "blocking-start"
+    private let stallOnResize: Int?
     private(set) var startEntered = false
+    private(set) var waitEntered = false
+    private(set) var resizeCount = 0
+    private(set) var resizeCancelled = false
     private var startContinuation: CheckedContinuation<Void, Never>?
     private var signals = [Int32]()
     private var exitCode: Int32?
     private var waitContinuation: CheckedContinuation<Int32, Never>?
+
+    init(stallOnResize: Int? = nil) {
+        self.stallOnResize = stallOnResize
+    }
 
     func start() async throws {
         startEntered = true
@@ -121,7 +170,12 @@ private actor BlockingStartProcess: ClientProcess {
         startContinuation = nil
     }
 
-    func resize(_ size: Terminal.Size) async throws {}
+    func resize(_ size: Terminal.Size) async throws {
+        resizeCount += 1
+        guard resizeCount == stallOnResize else { return }
+        defer { resizeCancelled = Task.isCancelled }
+        try await Task.sleep(for: .seconds(15))
+    }
 
     func kill(_ signal: Int32) async throws {
         signals.append(signal)
@@ -133,6 +187,7 @@ private actor BlockingStartProcess: ClientProcess {
     }
 
     func wait() async throws -> Int32 {
+        waitEntered = true
         if let exitCode {
             return exitCode
         }

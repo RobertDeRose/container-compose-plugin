@@ -6,15 +6,14 @@ import Darwin
 import Foundation
 import Logging
 
-/// The background process started by `--socket-path`. It runs the Docker
-/// socket forwarder and the published port forwarder as peers, and owns what
-/// they share: the machine session, the connection count, and the
-/// drain-and-exit sequence.
+/// Runs the Docker socket and published port forwarders.
+///
+/// Both share a machine session and drain their connections together.
 enum ComposeForwarderService {
-    /// Runs until SIGTERM, SIGINT, or SIGHUP. The first signal stops
-    /// accepting and releases the endpoint so a replacement can start, then
-    /// exits once open connections finish. A second exits now. Returns
-    /// immediately when another forwarder owns the endpoint.
+    /// Runs until interrupted or until another forwarder owns the endpoint.
+    ///
+    /// The first SIGTERM, SIGINT or SIGHUP releases the endpoint and drains open
+    /// connections. A second signal forces immediate exit.
     static func serve(endpoint: ComposeSocketEndpoint = ComposeSocketEndpoint()) async throws {
         LoggingSystem.bootstrap { label in StreamLogHandler.standardError(label: label) }
         let log = Logger(label: "container.compose.socket")
@@ -50,12 +49,8 @@ enum ComposeForwarderService {
         // An XPC connection does not survive an API server restart, so each
         // preparation uses a new process runner, as each port check does.
         let session = ComposeMachineSession {
-            let manager = ComposeMachineManager(processRunner: ComposeProcessRunner())
-            let snapshot = try await manager.ensureReady(log: log)
-            guard let containerID = snapshot.containerId else {
-                throw ContainerizationError(.invalidState, message: "Compose machine is running but has no backing container ID")
-            }
-            return containerID
+            let snapshot = try await ComposeMachineManager().ensureReady(log: log)
+            return try snapshot.requiredContainerID
         }
         let connections = ComposeConnectionTracker(log: log) {
             log.info("Docker socket forwarder stopped")
@@ -109,23 +104,51 @@ enum ComposeForwarderService {
             sources.append(source)
         }
 
-        withExtendedLifetime(sources) {}
+        defer { withExtendedLifetime(sources) {} }
         while true {
             try await Task.sleep(for: .seconds(3600))
         }
     }
 }
 
-/// Counts the open connections of every forwarder and runs the drain: once
-/// draining starts, the forwarders stop accepting, and the service finishes
-/// when the last connection closes. A second drain finishes at once.
+/// Accepts one pending connection on a non-blocking listening socket as
+/// a blocking, close-on-exec descriptor without SIGPIPE, or returns nil
+/// when none is pending.
+func acceptConnection(on descriptor: Int32) -> Int32? {
+    while true {
+        let connection = Darwin.accept(descriptor, nil, nil)
+        if connection < 0 {
+            if errno == EINTR || errno == ECONNABORTED {
+                continue
+            }
+            return nil
+        }
+        // Darwin inherits O_NONBLOCK. The first-byte probe needs a blocking
+        // socket until the relay takes over and polls both directions.
+        _ = fcntl(connection, F_SETFL, fcntl(connection, F_GETFL) & ~O_NONBLOCK)
+        _ = fcntl(connection, F_SETFD, FD_CLOEXEC)
+        var enabled: Int32 = 1
+        _ = setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+        return connection
+    }
+}
+
+/// Tracks connections across both forwarders.
+///
+/// The first drain stops both accept queues before checking the count. A second
+/// drain forces immediate exit.
 final class ComposeConnectionTracker: @unchecked Sendable {
     private let log: Logger
     private let finish: @Sendable () -> Void
     private let lock = NSLock()
     private var activeConnections = 0
-    private var draining = false
-    private var finished = false
+    private enum Phase {
+        case accepting
+        case stopping
+        case draining
+        case finished
+    }
+    private var phase = Phase.accepting
     private var onDrain: [@Sendable () -> Void] = []
 
     /// `finish` runs once, when the drain has nothing left to wait for.
@@ -134,22 +157,35 @@ final class ComposeConnectionTracker: @unchecked Sendable {
         self.finish = finish
     }
 
-    func opened() {
-        lock.withLock { activeConnections += 1 }
+    /// Registers a connection synchronously before its accept callback returns.
+    func track(_ connection: Int32, forward: @escaping @Sendable (Int32) async -> Void) {
+        guard opened() else {
+            _ = close(connection)
+            return
+        }
+        Task {
+            defer { closed() }
+            await forward(connection)
+        }
+    }
+
+    @discardableResult
+    func opened() -> Bool {
+        lock.withLock {
+            guard phase == .accepting || phase == .stopping else { return false }
+            activeConnections += 1
+            return true
+        }
     }
 
     func closed() {
         let last = lock.withLock {
             activeConnections -= 1
-            return draining && activeConnections == 0
+            guard phase == .draining, activeConnections == 0 else { return false }
+            phase = .finished
+            return true
         }
-        if last {
-            finishOnce()
-        }
-    }
-
-    var openConnections: Int {
-        lock.withLock { activeConnections }
+        if last { finish() }
     }
 
     /// Registers work to stop accepting connections when draining begins.
@@ -158,34 +194,34 @@ final class ComposeConnectionTracker: @unchecked Sendable {
     }
 
     func drain() {
-        let (alreadyDraining, actions) = lock.withLock {
-            defer { draining = true }
-            return (draining, onDrain)
+        let (previous, actions) = lock.withLock {
+            let previous = phase
+            phase = previous == .accepting ? .stopping : .finished
+            defer { onDrain.removeAll() }
+            return (previous, onDrain)
         }
-        if alreadyDraining {
-            finishOnce()
+        switch previous {
+        case .finished:
             return
-        }
-        for action in actions {
-            action()
-        }
-        // Count only after the actions stop accepting, so a connection
-        // accepted while they ran is waited for.
-        let connections = lock.withLock { activeConnections }
-        if connections == 0 {
-            finishOnce()
-            return
-        }
-        log.info("Waiting for open Docker connections", metadata: ["connections": "\(connections)"])
-    }
-
-    private func finishOnce() {
-        let first = lock.withLock {
-            defer { finished = true }
-            return !finished
-        }
-        if first {
+        case .stopping, .draining:
             finish()
+            return
+        case .accepting:
+            break
+        }
+        // A callback can finish a connection and then admit another. Only
+        // after the accept queues stop is a zero count final.
+        for action in actions { action() }
+        let pending = lock.withLock { () -> Int? in
+            guard phase == .stopping else { return nil }
+            phase = activeConnections == 0 ? .finished : .draining
+            return activeConnections
+        }
+        guard let pending else { return }
+        if pending == 0 {
+            finish()
+        } else {
+            log.info("Waiting for open connections", metadata: ["connections": "\(pending)"])
         }
     }
 }

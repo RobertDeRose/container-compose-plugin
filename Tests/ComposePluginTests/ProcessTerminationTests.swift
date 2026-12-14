@@ -159,7 +159,7 @@ struct ProcessTerminationTests {
     func processIOJoinsTerminationBeforeReturningCancellation() async throws {
         let process = ControlledTerminationProcess(withheld: [SIGTERM])
         let finished = CompletionFlag()
-        let io = try ComposeProcessIO.create(tty: false, interactive: false, detach: true)
+        let io = ComposeProcessIO.withoutStreams
         defer { try? io.close() }
         let task = Task {
             defer { finished.set() }
@@ -181,7 +181,7 @@ struct ProcessTerminationTests {
     @Test
     func processIOTerminatesTheGuestWhenWaitingForItFails() async throws {
         let process = FailingWaitProcess()
-        let io = try ComposeProcessIO.create(tty: false, interactive: false, detach: true)
+        let io = ComposeProcessIO.withoutStreams
         defer { try? io.close() }
         await #expect(throws: ContainerizationError.self) {
             try await io.handleProcess(process: process, log: Logger(label: "test.process-wait-failure"))

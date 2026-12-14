@@ -10,9 +10,9 @@ import Foundation
 import Logging
 import SystemPackage
 
-/// Serves the host Docker socket by bridging each connection to the guest
-/// daemon with `docker system dial-stdio`. The machine boots on the first
-/// request, not when the forwarder starts.
+/// Serves the host Docker socket by bridging each connection to the guest daemon with `docker system dial-stdio`.
+///
+/// The machine boots on the first request, not when the forwarder starts.
 final class ComposeSocketForwarder: @unchecked Sendable {
     private let session: ComposeMachineSession
     private let connections: ComposeConnectionTracker
@@ -36,11 +36,7 @@ final class ComposeSocketForwarder: @unchecked Sendable {
     /// Bridges an accepted connection in the background and takes ownership
     /// of its descriptor.
     func accepted(_ connection: Int32) {
-        connections.opened()
-        Task {
-            await forward(connection)
-            connections.closed()
-        }
+        connections.track(connection, forward: forward)
     }
 
     /// Bridges one client connection and takes ownership of its descriptor.
@@ -96,14 +92,7 @@ final class ComposeSocketForwarder: @unchecked Sendable {
         }
     }
 
-    static let dialStdioConfiguration = ProcessConfiguration(
-        executable: "/usr/bin/docker",
-        arguments: ["system", "dial-stdio"],
-        environment: ComposeEnvironment.guestDaemonEnvironmentEntries,
-        workingDirectory: "/",
-        terminal: false,
-        user: .id(uid: 0, gid: 0)
-    )
+    static let dialStdioConfiguration = ComposeGuestBridge.configuration(script: #"exec "$@""#, arguments: ["/usr/bin/docker", "system", "dial-stdio"])
 
     /// Answers with a Docker API error so clients report the cause instead of
     /// an unexplained EOF.
@@ -160,8 +149,9 @@ enum ComposeSocketIdentity {
     }
 }
 
-/// The single-instance lock held by a running forwarder. The file records the
-/// owner's process ID and identity for `--socket-path`.
+/// The single-instance lock held by a running forwarder.
+///
+/// The file records the owner's process ID and identity for `--socket-path`.
 final class ComposeSocketLock: @unchecked Sendable {
     struct Owner: Equatable {
         let pid: pid_t
@@ -212,9 +202,10 @@ final class ComposeSocketLock: @unchecked Sendable {
         return ComposeSocketLock(descriptor: descriptor)
     }
 
-    /// Returns the recorded owner while the lock is held. A released lock
-    /// keeps its last record, whose process ID may since belong to an
-    /// unrelated process.
+    /// Returns the recorded owner while the lock is held.
+    ///
+    /// A released lock keeps its last record, whose process ID may since belong to
+    /// an unrelated process.
     static func owner(at path: FilePath) -> Owner? {
         let descriptor = open(path.string, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
         guard descriptor >= 0 else {
@@ -273,8 +264,10 @@ final class ComposeSocketListener: @unchecked Sendable {
         self.inode = inode
     }
 
-    /// Binds `path`, replacing only a stale socket. The caller must hold the
-    /// forwarder lock so no live forwarder's socket can be removed.
+    /// Binds `path`, replacing only a stale socket.
+    ///
+    /// The caller must hold the forwarder lock so no live forwarder's socket can be
+    /// removed.
     static func bind(path: FilePath) throws -> ComposeSocketListener {
         try removeStaleSocket(at: path)
         var address = try ComposeSocketEndpoint.socketAddress(for: path)
@@ -330,29 +323,7 @@ final class ComposeSocketListener: @unchecked Sendable {
     /// Accepts one pending connection as a blocking descriptor, or returns nil
     /// when none is pending.
     func accept() -> Int32? {
-        Self.accept(descriptor)
-    }
-
-    /// Accepts one pending connection on a non-blocking listening socket as
-    /// a blocking, close-on-exec descriptor without SIGPIPE, or returns nil
-    /// when none is pending.
-    static func accept(_ descriptor: Int32) -> Int32? {
-        while true {
-            let connection = Darwin.accept(descriptor, nil, nil)
-            if connection < 0 {
-                if errno == EINTR || errno == ECONNABORTED {
-                    continue
-                }
-                return nil
-            }
-            // Accepted sockets inherit O_NONBLOCK on Darwin. The guest relay
-            // shares this file description and expects blocking I/O.
-            _ = fcntl(connection, F_SETFL, fcntl(connection, F_GETFL) & ~O_NONBLOCK)
-            _ = fcntl(connection, F_SETFD, FD_CLOEXEC)
-            var enabled: Int32 = 1
-            _ = setsockopt(connection, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
-            return connection
-        }
+        acceptConnection(on: descriptor)
     }
 
     func close() {

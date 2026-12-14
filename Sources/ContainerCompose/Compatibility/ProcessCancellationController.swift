@@ -6,9 +6,13 @@ import Darwin
 import Foundation
 import Logging
 
-/// Owns the entire termination sequence. ClientProcess.kill must cooperate with
-/// cancellation; the XPC reply wait does so even when the service never replies.
+/// Owns bounded signal delivery and escalation for one guest process.
+///
+/// The deadline depends on `ClientProcess.kill` supporting cancellation while
+/// waiting for a reply.
 final class ProcessCancellationController: @unchecked Sendable {
+    static let defaultGracePeriod: Duration = .seconds(2)
+
     private let process: any ClientProcess
     private let gracePeriod: Duration
     private let requestTimeout: Duration
@@ -20,7 +24,7 @@ final class ProcessCancellationController: @unchecked Sendable {
 
     init(
         process: any ClientProcess,
-        gracePeriod: Duration = .seconds(2),
+        gracePeriod: Duration = ProcessCancellationController.defaultGracePeriod,
         requestTimeout: Duration = .seconds(5),
         log: Logger = Logger(label: "container.process")
     ) {
@@ -35,7 +39,7 @@ final class ProcessCancellationController: @unchecked Sendable {
             guard !terminationStarted, !exited else { return }
             terminationStarted = true
             // This task must survive cancellation of the local process wait.
-            // It is retained, joined by ProcessIO, and bounded by both deadlines.
+            // Its owner joins it after delivery or the bounded escalation.
             termination = Task { await terminate() }
         }
     }
@@ -50,6 +54,9 @@ final class ProcessCancellationController: @unchecked Sendable {
         // Cancellation handlers may acquire locks. Do not run them under ours.
         task?.cancel()
     }
+
+    /// Whether the remote wait has confirmed exit, independently of signal delivery.
+    var exitConfirmed: Bool { lock.withLock { exited } }
 
     func waitForCompletion() async {
         let task = lock.withLock { termination }

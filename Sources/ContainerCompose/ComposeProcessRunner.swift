@@ -33,10 +33,17 @@ final class ComposeProcessCancellation: @unchecked Sendable {
 struct ComposeCapturedProcess: Sendable, Equatable {
     let exitCode: Int32
     let output: String
+}
 
-    init(exitCode: Int32, output: String) {
-        self.exitCode = exitCode
-        self.output = output
+extension MachineSnapshot {
+    /// The backing container for operations requiring a running machine.
+    var requiredContainerID: String {
+        get throws {
+            guard let containerId else {
+                throw ContainerizationError(.invalidState, message: "Compose machine is running but has no backing container ID")
+            }
+            return containerId
+        }
     }
 }
 
@@ -51,16 +58,10 @@ struct ComposeProcessRunner: Sendable {
     func run(
         snapshot: MachineSnapshot,
         arguments: [String],
-        environment: [String: String],
-        workingDirectory: String,
+        environment: ComposeEnvironment,
         log: Logger
     ) async throws -> Int32 {
-        guard let containerId = snapshot.containerId else {
-            throw ContainerizationError(
-                .invalidState,
-                message: "Compose machine is running but has no backing container ID"
-            )
-        }
+        let containerId = try snapshot.requiredContainerID
 
         let tty = isatty(STDIN_FILENO) == 1 && isatty(STDOUT_FILENO) == 1
         // Compose must receive piped stdin for commands such as `exec -T` and
@@ -69,8 +70,6 @@ struct ComposeProcessRunner: Sendable {
         // is rewritten so it names the host command.
         let io = try ComposeProcessIO.create(
             tty: tty,
-            interactive: true,
-            detach: false,
             stdoutRewriter: ComposeHelpOutput.isHelpRequest(arguments) ? ComposeHelpOutput.Rewriter() : nil
         )
         defer {
@@ -83,8 +82,8 @@ struct ComposeProcessRunner: Sendable {
             configuration: ProcessConfiguration(
                 executable: "/usr/bin/docker",
                 arguments: ["compose"] + arguments,
-                environment: environment.map { "\($0.key)=\($0.value)" },
-                workingDirectory: workingDirectory,
+                environment: environment.variables.map { "\($0.key)=\($0.value)" },
+                workingDirectory: environment.workingDirectory,
                 terminal: tty,
                 user: .id(uid: 0, gid: 0)
             ),
@@ -94,9 +93,7 @@ struct ComposeProcessRunner: Sendable {
         return try await io.handleProcess(process: process, log: log)
     }
 
-    /// Runs a short diagnostic command and captures combined stdout/stderr.
-    /// This is used for daemon readiness checks and diagnostics, not forwarded
-    /// user commands.
+    /// Captures bounded output from a short guest setup or diagnostic command.
     func capture(
         snapshot: MachineSnapshot,
         executable: String,
@@ -106,12 +103,7 @@ struct ComposeProcessRunner: Sendable {
         timeout: Duration = .seconds(5),
         maxOutputBytes: Int = 1024 * 1024
     ) async throws -> ComposeCapturedProcess {
-        guard let containerId = snapshot.containerId else {
-            throw ContainerizationError(
-                .invalidState,
-                message: "Compose machine is running but has no backing container ID"
-            )
-        }
+        let containerId = try snapshot.requiredContainerID
 
         let stdout = Pipe()
         let stderr = Pipe()
@@ -173,43 +165,44 @@ struct ComposeProcessRunner: Sendable {
             try? stderr.fileHandleForReading.close()
         }
 
+        enum ResultPart {
+            case stdout(Data)
+            case stderr(Data)
+            case exit(Int32)
+        }
+
         do {
             return try await Timeout.run(for: timeout) {
                 try await withTaskCancellationHandler {
-                    do {
-                        try Task.checkCancellation()
-                        try await process.start()
-                        try Task.checkCancellation()
-                        async let output: Data = {
-                            do {
-                                return try Self.readAll(
-                                    from: stdout.fileHandleForReading,
-                                    maxBytes: maxOutputBytes
-                                )
-                            } catch {
-                                stopCapture()
-                                throw error
+                    try await withThrowingTaskGroup(of: ResultPart.self) { group in
+                        do {
+                            try Task.checkCancellation()
+                            try await process.start()
+                            try Task.checkCancellation()
+                            group.addTask { .stdout(try await readPipe(stdout, maxBytes: maxOutputBytes)) }
+                            group.addTask { .stderr(try await readPipe(stderr, maxBytes: maxOutputBytes)) }
+                            group.addTask { .exit(try await process.wait()) }
+
+                            // Observe a failed wait immediately even if a pipe is
+                            // still open. Successful exit still requires both EOFs.
+                            var output = Data()
+                            var diagnostic = Data()
+                            var status: Int32?
+                            for try await part in group {
+                                switch part {
+                                case .stdout(let data): output = data
+                                case .stderr(let data): diagnostic = data
+                                case .exit(let code): status = code
+                                }
                             }
-                        }()
-                        async let error: Data = {
-                            do {
-                                return try Self.readAll(
-                                    from: stderr.fileHandleForReading,
-                                    maxBytes: maxOutputBytes
-                                )
-                            } catch {
-                                stopCapture()
-                                throw error
-                            }
-                        }()
-                        async let exitCode = process.wait()
-                        let (capturedOutput, capturedError, status) = try await (output, error, exitCode)
-                        var text = String(decoding: capturedOutput, as: UTF8.self)
-                        text.append(String(decoding: capturedError, as: UTF8.self))
-                        return ComposeCapturedProcess(exitCode: status, output: text)
-                    } catch {
-                        stopCapture()
-                        throw error
+                            guard let status else { throw CancellationError() }
+                            let text = String(decoding: output, as: UTF8.self) + String(decoding: diagnostic, as: UTF8.self)
+                            return ComposeCapturedProcess(exitCode: status, output: text)
+                        } catch {
+                            // Wake blocked readers before the group joins them.
+                            stopCapture()
+                            throw error
+                        }
                     }
                 } onCancel: {
                     stopCapture()
@@ -224,6 +217,14 @@ struct ComposeProcessRunner: Sendable {
                 message: "process did not exit within \(timeout)"
             )
         }
+    }
+
+    private static func readPipe(_ pipe: Pipe, maxBytes: Int) async throws -> Data {
+        // A blocking read can occupy the last worker needed to run the
+        // process wait or timeout. Closing the reader wakes this thread.
+        try await ComposeGuestBridge.onThread {
+            Result { try readAll(from: pipe.fileHandleForReading, maxBytes: maxBytes) }
+        }.get()
     }
 
     static func readAll(from handle: FileHandle, maxBytes: Int) throws -> Data {

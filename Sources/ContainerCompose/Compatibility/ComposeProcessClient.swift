@@ -13,8 +13,7 @@ import ContainerizationOS
 import Darwin
 import Foundation
 
-/// Uses the upstream process routes, with local cancellation and FileHandle fixes.
-/// It does not add a service or require a patched host daemon.
+/// Adapts upstream process routes for cancellable waits and handle transfer.
 struct ComposeProcessClient: Sendable {
     private let connection = ComposeXPCConnection()
 
@@ -43,6 +42,14 @@ struct ComposeProcessClient: Sendable {
         request.set(key: XPCKeys.id.rawValue, value: containerId)
         request.set(key: XPCKeys.processIdentifier.rawValue, value: processId)
         request.set(key: XPCKeys.processConfig.rawValue, value: try JSONEncoder().encode(configuration))
+        try Self.transfer(stdio, to: request)
+        try await connection.send(request)
+        return ComposeRemoteProcess(containerID: containerId, id: processId, connection: connection)
+    }
+
+    /// Transfers guest handles to XPC and closes the local originals even on partial failure.
+    static func transfer(_ stdio: [FileHandle?], to request: XPCMessage, duplicate: (Int32) -> xpc_object_t? = { xpc_fd_create($0) }) throws {
+        defer { for handle in stdio { try? handle?.close() } }
         let keys: [XPCKeys] = [.stdin, .stdout, .stderr]
         guard stdio.count <= keys.count else {
             throw ContainerizationError(.invalidArgument, message: "at most three stdio handles are supported")
@@ -51,14 +58,11 @@ struct ComposeProcessClient: Sendable {
             guard let handle else { continue }
             // xpc_fd_create duplicates the descriptor. Close the FileHandle,
             // not its raw descriptor, so later cleanup cannot close a reused fd.
-            guard let descriptor = xpc_fd_create(handle.fileDescriptor) else {
+            guard let descriptor = duplicate(handle.fileDescriptor) else {
                 throw ContainerizationError(.internalError, message: "failed to transfer process stdio")
             }
-            try handle.close()
             xpc_dictionary_set_value(request.underlying, keys[index].rawValue, descriptor)
         }
-        try await connection.send(request)
-        return ComposeRemoteProcess(containerID: containerId, id: processId, connection: connection)
     }
 }
 

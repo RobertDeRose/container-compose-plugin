@@ -25,6 +25,6 @@ package: stage
 	./scripts/package.sh
 
 lint:
-	$(SWIFT) format lint --recursive Sources Tests
+	$(SWIFT) format lint --strict --recursive Sources Tests Package.swift
 	for script in scripts/*.sh; do bash -n "$$script"; done
 	sh -n machine-image/container-compose-idle-shutdown

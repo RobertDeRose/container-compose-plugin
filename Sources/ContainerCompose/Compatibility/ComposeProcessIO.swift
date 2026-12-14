@@ -17,264 +17,98 @@
 //===----------------------------------------------------------------------===//
 
 import ContainerAPIClient
-import ContainerizationExtras
 import ContainerizationOS
 import Darwin
 import Foundation
 import Logging
 
+/// Connects the host terminal or pipeline to a single forwarded Compose command.
 struct ComposeProcessIO: Sendable {
-    let stdin: Pipe?
-    let stdout: Pipe?
-    let stderr: Pipe?
-    var ioTracker: IoTracker?
+    typealias OutputResult = Result<Void, any Error>
 
-    static let signalSet: [Int32] = [
-        SIGTERM,
-        SIGINT,
-        SIGUSR1,
-        SIGUSR2,
-        SIGWINCH,
-    ]
-
-    struct IoTracker: Sendable {
-        let stream: AsyncStream<Void>
-        let cont: AsyncStream<Void>.Continuation
-        let configuredStreams: Int
-    }
-
-    let stdio: [FileHandle?]
-
+    let stdin: Input?
+    let outputs: [Pipe]
+    let drained: AsyncStream<OutputResult>
     let console: Terminal?
 
-    static func create(
-        tty: Bool,
-        interactive: Bool,
-        detach: Bool,
-        stdoutRewriter: ComposeHelpOutput.Rewriter? = nil
-    ) throws -> ComposeProcessIO {
-        let current: Terminal? = try {
-            if !tty || !interactive {
-                return nil
-            }
-            let current = try Terminal(descriptor: STDIN_FILENO)
-            try current.setraw()
-            return current
-        }()
+    /// The process client consumes and closes these guest ends during transfer.
+    var stdio: [FileHandle?] {
+        [stdin?.pipe.fileHandleForReading] + outputs.map { $0.fileHandleForWriting }
+    }
 
-        var stdio = [FileHandle?](repeating: nil, count: 3)
-
-        let stdin: Pipe? = {
-            if !interactive {
-                return nil
-            }
-            return Pipe()
-        }()
-
-        if let stdin {
-            let pin = FileHandle.standardInput
-            let stdinComposeOSFile = ComposeOSFile(fd: pin.fileDescriptor)
-            let pipeComposeOSFile = ComposeOSFile(fd: stdin.fileHandleForWriting.fileDescriptor)
-            try stdinComposeOSFile.makeNonBlocking()
-            nonisolated(unsafe) let buf = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: Int(getpagesize()))
-
-            pin.readabilityHandler = { _ in
-                Self.streamStdin(
-                    from: stdinComposeOSFile,
-                    to: pipeComposeOSFile,
-                    buffer: buf,
-                ) {
-                    pin.readabilityHandler = nil
-                    buf.deallocate()
-                    try? stdin.fileHandleForWriting.close()
-                }
-            }
-            stdio[0] = stdin.fileHandleForReading
+    static func create(tty: Bool, stdoutRewriter: ComposeHelpOutput.Rewriter? = nil) throws -> Self {
+        let console = tty ? try Terminal(descriptor: STDIN_FILENO) : nil
+        // Ignore SIGPIPE locally so inherited output flags stay unchanged.
+        signal(SIGPIPE, SIG_IGN)
+        let input = try Input(console: console)
+        let (drained, completion) = AsyncStream<OutputResult>.makeStream()
+        var outputs = [output(to: .standardOutput, rewriter: stdoutRewriter, completion: completion)]
+        if !tty {
+            outputs.append(output(to: .standardError, rewriter: nil, completion: completion))
         }
+        return Self(stdin: input, outputs: outputs, drained: drained, console: console)
+    }
 
-        let stdout: Pipe? = {
-            if detach {
-                return nil
-            }
-            return Pipe()
-        }()
-
-        var configuredStreams = 0
-        let (stream, cc) = AsyncStream<Void>.makeStream()
-        if let stdout {
-            configuredStreams += 1
-
-            stdio[1] = stdout.fileHandleForWriting
-            let pout = FileHandle.standardOutput
-            let rout = stdout.fileHandleForReading
-            rout.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    rout.readabilityHandler = nil
-                    if let remainder = stdoutRewriter?.finish(), !remainder.isEmpty {
-                        try? pout.write(contentsOf: remainder)
-                    }
-                    cc.yield()
+    /// Copies a guest output stream and reports EOF or a failed host write once.
+    static func output(
+        to destination: FileHandle,
+        rewriter: ComposeHelpOutput.Rewriter?,
+        completion: AsyncStream<OutputResult>.Continuation
+    ) -> Pipe {
+        let pipe = Pipe()
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            let data = handle.availableData
+            let chunk = data.isEmpty ? rewriter?.finish() : rewriter?.process(data) ?? data
+            do {
+                if let chunk, !chunk.isEmpty { try destination.write(contentsOf: chunk) }
+                guard data.isEmpty else { return }
+                handle.readabilityHandler = nil
+            } catch {
+                // Wake a blocked guest writer even if the host cannot save its output.
+                handle.readabilityHandler = nil
+                try? handle.close()
+                // FileHandle wraps POSIX errors. Only EPIPE is a normal early close.
+                let failure = error as NSError
+                let cause = failure.userInfo[NSUnderlyingErrorKey] as? NSError ?? failure
+                if cause.domain != NSPOSIXErrorDomain || cause.code != EPIPE {
+                    completion.yield(.failure(cause))
                     return
                 }
-                do {
-                    if let stdoutRewriter {
-                        let rewritten = stdoutRewriter.process(data)
-                        if !rewritten.isEmpty {
-                            try pout.write(contentsOf: rewritten)
-                        }
-                    } else {
-                        try pout.write(contentsOf: data)
-                    }
-                } catch {
-                    rout.readabilityHandler = nil
-                    cc.yield()
-                }
             }
+            completion.yield(.success(()))
         }
-
-        let stderr: Pipe? = {
-            if detach || tty {
-                return nil
-            }
-            return Pipe()
-        }()
-        if let stderr {
-            configuredStreams += 1
-            let perr: FileHandle = .standardError
-            let rerr = stderr.fileHandleForReading
-            rerr.readabilityHandler = { handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    rerr.readabilityHandler = nil
-                    cc.yield()
-                    return
-                }
-                do {
-                    try perr.write(contentsOf: data)
-                } catch {
-                    rerr.readabilityHandler = nil
-                    cc.yield()
-                }
-            }
-            stdio[2] = stderr.fileHandleForWriting
-        }
-
-        var ioTracker: IoTracker? = nil
-        if configuredStreams > 0 {
-            ioTracker = .init(stream: stream, cont: cc, configuredStreams: configuredStreams)
-        }
-
-        return .init(
-            stdin: stdin,
-            stdout: stdout,
-            stderr: stderr,
-            ioTracker: ioTracker,
-            stdio: stdio,
-            console: current
-        )
+        return pipe
     }
 
     func handleProcess(process: ClientProcess, log: Logger) async throws -> Int32 {
-        let signals = AsyncSignalHandler.create(notify: Self.signalSet)
-        let signalStream = signals.signals
+        // Buffer signals during startup. Own the sources directly so a failed
+        // start can finish the stream without reentering the handler's lock.
+        let (signalStream, sender) = AsyncStream.makeStream(of: Int32.self)
+        let sources = [SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number)
+            source.setEventHandler { sender.yield(number) }
+            source.resume()
+            return source
+        }
+        defer {
+            for source in sources { source.cancel() }
+            sender.finish()
+        }
         let cancellation = ProcessCancellationController(process: process, log: log)
-        defer { signals.cancel() }
         do {
             let status = try await withTaskCancellationHandler(
                 operation: {
-                    try await withThrowingTaskGroup(of: Int32?.self, returning: Int32.self) { group in
-                        try Task.checkCancellation()
-                        try await process.start()
-                        try Task.checkCancellation()
-                        try closeAfterStart()
-
-                        let waitAdded = group.addTaskUnlessCancelled {
-                            let code = try await process.wait()
-                            cancellation.processExited()
-                            try await wait()
-                            return code
-                        }
-
-                        guard waitAdded else {
-                            group.cancelAll()
-                            return -1
-                        }
-
-                        if let current = console {
-                            let size = try current.size
-                            // It's supremely possible the process could've exited already. We shouldn't treat
-                            // this as fatal.
-                            try? await process.resize(size)
-                            _ = group.addTaskUnlessCancelled {
-                                for await sig in signalStream {
-                                    switch sig {
-                                    case SIGWINCH:
-                                        do {
-                                            try await process.resize(try current.size)
-                                        } catch {
-                                            log.error(
-                                                "failed to send terminal resize event",
-                                                metadata: [
-                                                    "error": "\(error)"
-                                                ]
-                                            )
-                                        }
-                                    case SIGINT, SIGTERM, SIGUSR1, SIGUSR2:
-                                        do {
-                                            try await process.kill(sig)
-                                        } catch {
-                                            log.error(
-                                                "failed to send signal",
-                                                metadata: [
-                                                    "signal": "\(sig)",
-                                                    "error": "\(error)",
-                                                ]
-                                            )
-                                        }
-                                    default:
-                                        continue
-                                    }
-                                }
-                                return nil
-                            }
-                        } else {
-                            _ = group.addTaskUnlessCancelled {
-                                for await sig in signalStream {
-                                    do {
-                                        try await process.kill(sig)
-                                    } catch {
-                                        log.error(
-                                            "failed to send signal",
-                                            metadata: [
-                                                "signal": "\(sig)",
-                                                "error": "\(error)",
-                                            ]
-                                        )
-                                    }
-                                }
-                                return nil
-                            }
-                        }
-
-                        while true {
-                            let result = try await group.next()
-                            if result == nil {
-                                return -1
-                            }
-                            let status = result!
-                            if let status {
-                                group.cancelAll()
-                                return status
-                            }
-                        }
-                        return -1
-                    }
+                    try Task.checkCancellation()
+                    try await process.start()
+                    try Task.checkCancellation()
+                    return try await waitForCompletion(of: process, signals: signalStream, cancellation: cancellation, log: log)
                 },
                 onCancel: {
                     cancellation.cancel()
                 })
             await cancellation.waitForCompletion()
+            try Task.checkCancellation()
             return status
         } catch {
             // A failed start or wait does not confirm exit: the guest process
@@ -288,159 +122,159 @@ struct ComposeProcessIO: Sendable {
         }
     }
 
-    func closeAfterStart() throws {
-        try stdin?.fileHandleForReading.close()
-        try stdout?.fileHandleForWriting.close()
-        try stderr?.fileHandleForWriting.close()
-    }
-
-    func close() throws {
-        try console?.reset()
-    }
-
-    func wait() async throws {
-        guard let ioTracker = self.ioTracker else {
-            return
+    /// Observes host writes and exit for a started guest.
+    ///
+    /// Exit or a write failure starts the drain deadline. The caller joins
+    /// any termination requests before releasing the command's pipes.
+    func waitForCompletion(
+        of process: any ClientProcess,
+        signals: AsyncStream<Int32>,
+        cancellation: ProcessCancellationController,
+        log: Logger
+    ) async throws -> Int32 {
+        enum Event {
+            case exit(Int32)
+            case output(OutputResult)
+            case deadline
         }
-        do {
-            try await Timeout.run(seconds: 3) {
-                var counter = ioTracker.configuredStreams
-                for await _ in ioTracker.stream {
-                    counter -= 1
-                    if counter == 0 {
-                        ioTracker.cont.finish()
-                        break
+
+        return try await withThrowingTaskGroup(of: Event.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                .exit(try await waitForExit(of: process, signals: signals, cancellation: cancellation, log: log))
+            }
+            var pending = outputs.count
+            var status: Int32?
+            var writeFailure: (any Error)?
+            var deadlineStarted = false
+            let readOutput: @Sendable () async throws -> Event = {
+                var iterator = drained.makeAsyncIterator()
+                guard let result = await iterator.next() else { throw CancellationError() }
+                return .output(result)
+            }
+            if pending > 0 { group.addTask(operation: readOutput) }
+            do {
+                while let event = try await group.next() {
+                    switch event {
+                    case .exit(let code):
+                        status = code
+                    case .output(let result):
+                        pending -= 1
+                        if case .failure(let error) = result, writeFailure == nil {
+                            writeFailure = error
+                            cancellation.cancel()
+                        }
+                        if pending > 0 { group.addTask(operation: readOutput) }
+                    case .deadline:
+                        throw CancellationError()
+                    }
+                    if let status, pending == 0 {
+                        if let writeFailure { throw writeFailure }
+                        return status
+                    }
+                    if !deadlineStarted && (status != nil || writeFailure != nil) {
+                        deadlineStarted = true
+                        group.addTask {
+                            try await Task.sleep(for: .seconds(3))
+                            return .deadline
+                        }
+                    }
+                }
+                throw CancellationError()
+            } catch {
+                // A failed wait or a late diagnostic cannot erase the original write error.
+                throw writeFailure ?? error
+            }
+        }
+    }
+
+    /// Forwards signals and terminal changes independently until the guest wait ends.
+    private func waitForExit(
+        of process: any ClientProcess,
+        signals: AsyncStream<Int32>,
+        cancellation: ProcessCancellationController,
+        log: Logger
+    ) async throws -> Int32 {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            // Read the current size on demand. One pending change covers a burst of resizes.
+            let (resizes, resize) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            if let console {
+                group.addTask {
+                    // A short command can exit before its first resize.
+                    try? await process.resize(console.size)
+                    for await _ in resizes {
+                        guard !Task.isCancelled else { return }
+                        do {
+                            try await process.resize(console.size)
+                        } catch {
+                            guard !Task.isCancelled else { return }
+                            log.error("Failed to resize terminal", metadata: ["error": "\(error)"])
+                        }
                     }
                 }
             }
-        } catch {
-            throw error
+            group.addTask {
+                for await signal in signals {
+                    guard !Task.isCancelled else { return }
+                    if signal == SIGWINCH, console != nil {
+                        resize.yield()
+                        continue
+                    }
+                    do {
+                        try await process.kill(signal)
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        log.error("Failed to forward signal", metadata: ["signal": "\(signal)", "error": "\(error)"])
+                    }
+                }
+            }
+            defer { group.cancelAll() }
+            let status = try await process.wait()
+            cancellation.processExited()
+            return status
         }
     }
 
-    static func streamStdin(
-        from: ComposeOSFile,
-        to: ComposeOSFile,
-        buffer: UnsafeMutableBufferPointer<UInt8>,
-        onErrorOrEOF: () -> Void,
-    ) {
-        while true {
-            let (bytesRead, action) = from.read(buffer)
-            if bytesRead > 0 {
-                let view = UnsafeMutableBufferPointer(
-                    start: buffer.baseAddress,
-                    count: bytesRead
-                )
-
-                let (bytesWritten, _) = to.write(view)
-                if bytesWritten != bytesRead {
-                    onErrorOrEOF()
-                    return
-                }
-            }
-
-            switch action {
-            case .error(_), .eof, .brokenPipe:
-                onErrorOrEOF()
-                return
-            case .again:
-                return
-            case .success:
-                break
-            }
-        }
+    func close() throws {
+        stdin?.close()
+        for output in outputs { output.fileHandleForReading.readabilityHandler = nil }
+        try console?.reset()
     }
 }
 
-struct ComposeOSFile: Sendable {
-    private let fd: Int32
+extension ComposeProcessIO {
+    /// Copies stdin on a dedicated thread until EOF or an explicit stop.
+    struct Input: Sendable {
+        let pipe = Pipe()
+        private let wake = Pipe()
+        private let finished = DispatchGroup()
+        private let restoreBlocking: Bool
 
-    enum IOAction: Equatable {
-        case eof
-        case again
-        case success
-        case brokenPipe
-        case error(_ errno: Int32)
-    }
+        init(console: Terminal?) throws {
+            _ = try ComposeOSFile(fd: pipe.fileHandleForWriting.fileDescriptor).makeNonBlocking()
+            let source = ComposeOSFile(fd: STDIN_FILENO)
+            restoreBlocking = try source.makeNonBlocking()
+            do {
+                try console?.setraw()
+            } catch {
+                if restoreBlocking { source.restoreBlockingMode() }
+                throw error
+            }
 
-    init(fd: Int32) {
-        self.fd = fd
-    }
-
-    init(handle: FileHandle) {
-        self.fd = handle.fileDescriptor
-    }
-
-    func makeNonBlocking() throws {
-        let flags = fcntl(fd, F_GETFL)
-        guard flags != -1 else {
-            throw POSIXError.fromErrno()
+            finished.enter()
+            Thread.detachNewThread { [pipe, wake, finished] in
+                let writer = pipe.fileHandleForWriting
+                _ = ComposeOSFile.pump(from: STDIN_FILENO, to: writer.fileDescriptor, wake: wake.fileHandleForReading.fileDescriptor)
+                try? writer.close()
+                finished.leave()
+            }
         }
 
-        if fcntl(fd, F_SETFL, flags | O_NONBLOCK) == -1 {
-            throw POSIXError.fromErrno()
-        }
-    }
-
-    func write(_ buffer: UnsafeMutableBufferPointer<UInt8>) -> (wrote: Int, action: IOAction) {
-        if buffer.count == 0 {
-            return (0, .success)
-        }
-
-        var bytesWrote: Int = 0
-        while true {
-            let n = Darwin.write(
-                self.fd,
-                buffer.baseAddress!.advanced(by: bytesWrote),
-                buffer.count - bytesWrote
-            )
-            if n == -1 {
-                if errno == EAGAIN || errno == EIO {
-                    return (bytesWrote, .again)
-                }
-                return (bytesWrote, .error(errno))
-            }
-
-            if n == 0 {
-                return (bytesWrote, .brokenPipe)
-            }
-
-            bytesWrote += n
-            if bytesWrote < buffer.count {
-                continue
-            }
-            return (bytesWrote, .success)
-        }
-    }
-
-    func read(_ buffer: UnsafeMutableBufferPointer<UInt8>) -> (read: Int, action: IOAction) {
-        if buffer.count == 0 {
-            return (0, .success)
-        }
-
-        var bytesRead: Int = 0
-        while true {
-            let n = Darwin.read(
-                self.fd,
-                buffer.baseAddress!.advanced(by: bytesRead),
-                buffer.count - bytesRead
-            )
-            if n == -1 {
-                if errno == EAGAIN || errno == EIO {
-                    return (bytesRead, .again)
-                }
-                return (bytesRead, .error(errno))
-            }
-
-            if n == 0 {
-                return (bytesRead, .eof)
-            }
-
-            bytesRead += n
-            if bytesRead < buffer.count {
-                continue
-            }
-            return (bytesRead, .success)
+        /// Wake either poll and join the worker before changing shared stdin flags.
+        func close() {
+            try? wake.fileHandleForWriting.close()
+            finished.wait()
+            if restoreBlocking { ComposeOSFile(fd: STDIN_FILENO).restoreBlockingMode() }
         }
     }
 }

@@ -45,13 +45,13 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
 
     private static let heartbeatBeats = Int(heartbeatInterval.components.seconds) / scanInterval
 
-    /// Prints `ports <address>/<port> ...` for the TCP `docker-proxy`
-    /// bindings at start, on every change, and every heartbeat. It exits at
-    /// EOF on stdin, which the runtime delivers when the forwarder closes its
-    /// end of the input pipe, even if a kill request cannot reach the
-    /// runtime. Background commands get `/dev/null` as stdin, so the original
-    /// stdin is passed through descriptor 3. SIGKILL, because an inherited
-    /// ignored SIGTERM would leave the watcher running.
+    /// Prints `ports <address>/<port> ...` for the TCP `docker-proxy` bindings at start, on every change, and every heartbeat.
+    ///
+    /// It exits at EOF on stdin, which the runtime delivers when the forwarder
+    /// closes its end of the input pipe, even if a kill request cannot reach the
+    /// runtime. Background commands get `/dev/null` as stdin, so the original stdin
+    /// is passed through descriptor 3. SIGKILL, because an inherited ignored SIGTERM
+    /// would leave the watcher running.
     static let watchScript = """
         exec 3<&0
         { cat <&3 >/dev/null; kill -9 $$; } &
@@ -84,23 +84,17 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         done
         """
 
-    static let watchConfiguration = ProcessConfiguration(
-        executable: "/bin/sh",
-        arguments: ["-c", watchScript],
-        environment: ComposeEnvironment.guestDaemonEnvironmentEntries,
-        workingDirectory: "/",
-        terminal: false,
-        user: .id(uid: 0, gid: 0)
-    )
+    static let watchConfiguration = ComposeEnvironment.daemonProcess(executable: "/bin/sh", arguments: ["-c", watchScript])
 
     private let log: Logger
     private let lock = NSLock()
     private var stopped = false
-    private var watcher: (any ClientProcess)?
+    private var stopRequest: AsyncStream<Void>.Continuation?
     private var foreignReported = false
-    /// The backing container whose guest token last matched. The marker is
-    /// written once per machine and a container exists for one boot, so the
-    /// check is made once per boot: the runtime keeps a record of every exec
+    /// The backing container whose guest token last matched.
+    ///
+    /// The marker is written once per machine and a container exists for one boot,
+    /// so the check is made once per boot: the runtime keeps a record of every exec
     /// process until the machine stops.
     private var verifiedContainerID: String?
 
@@ -149,58 +143,45 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
     }
 
     func stopWatching() {
-        let process = lock.withLock {
+        let request = lock.withLock {
             stopped = true
-            return watcher
+            return stopRequest
         }
-        if let process {
-            Task { try? await process.kill(SIGKILL) }
-        }
+        request?.finish()
     }
 
     func watch(
         containerID: String,
         report: @escaping @Sendable ([UInt16: String]) async -> Void
     ) async -> ComposePortForwarder.WatchOutcome {
-        let client = ComposeProcessClient()
-        let process: any ClientProcess
-        let reader: Int32
-        let lifeline: Int32
+        guard !lock.withLock({ stopped }) else { return .stopped }
         do {
-            let input = try ComposeRelayPipe()
-            let output = try ComposeRelayPipe()
-            process = try await client.createProcess(
-                containerId: containerID,
-                processId: UUID().uuidString.lowercased(),
-                configuration: Self.watchConfiguration,
-                stdio: [input.takeReadEnd(), output.takeWriteEnd(), nil]
-            )
-            lifeline = input.takeOwnedEnd()
-            do {
-                try await process.start()
-            } catch {
-                _ = close(lifeline)
-                throw error
-            }
-            reader = output.takeOwnedEnd()
+            let guest = try await ComposePipedProcess.create(containerID: containerID, configuration: Self.watchConfiguration)
+            return try await startAndFollow(guest, report: report)
         } catch {
             log.debug("Cannot start the published port watcher", metadata: ["error": "\(error)"])
             return .notStarted
         }
-        let alreadyStopped = lock.withLock {
-            watcher = process
-            return stopped
-        }
-        defer { lock.withLock { watcher = nil } }
-        if alreadyStopped {
-            try? await process.kill(SIGKILL)
-        }
-        defer { withExtendedLifetime(client) {} }
-        return await Self.follow(process: process, reader: reader, lifeline: lifeline, report: report)
     }
 
-    /// Applies the watcher's reports until it ends, and works out how.
-    static func follow(
+    /// Shutdown during creation leaves a process that has never run and needs no signal.
+    func startAndFollow(
+        _ guest: ComposePipedProcess,
+        report: @escaping @Sendable ([UInt16: String]) async -> Void
+    ) async throws -> ComposePortForwarder.WatchOutcome {
+        guard !lock.withLock({ stopped }) else {
+            guest.closePipes()
+            return .stopped
+        }
+        try await guest.start(log: log)
+        return await follow(process: guest.process, reader: guest.output, lifeline: guest.input, report: report)
+    }
+
+    /// Applies reports until the watcher ends or shutdown is requested.
+    ///
+    /// Takes ownership of both descriptors, including when startup finishes
+    /// after shutdown. Only this method closes the watcher's stdin.
+    func follow(
         process: any ClientProcess,
         reader: Int32,
         lifeline: Int32,
@@ -211,12 +192,31 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         enum End: Equatable {
             case reports(reported: Bool)
             case stalled
+            case stopped
             case exited
             case waitFailed
             case graceElapsed
         }
+        let (stop, request) = AsyncStream<Void>.makeStream()
+        let registered = lock.withLock {
+            guard !stopped else { return false }
+            stopRequest = request
+            return true
+        }
+        guard registered else {
+            _ = close(lifeline)
+            _ = close(reader)
+            try? await process.kill(SIGKILL)
+            return .stopped
+        }
+        defer { lock.withLock { stopRequest = nil } }
         let events = Self.lines(from: reader, timeout: heartbeatTimeout)
         return await withTaskGroup(of: End.self) { group in
+            group.addTask {
+                var iterator = stop.makeAsyncIterator()
+                _ = await iterator.next()
+                return .stopped
+            }
             group.addTask {
                 var reported = false
                 for await event in events {
@@ -254,7 +254,7 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
                 // Output that ended without stalling most likely means an
                 // exit about to be confirmed.
                 case .reports: true
-                case .stalled, .waitFailed, .graceElapsed: false
+                case .stalled, .stopped, .waitFailed, .graceElapsed: false
                 }
             if awaitingTheOtherSide {
                 group.addTask {
@@ -265,16 +265,18 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
                     ends.append(second)
                 }
             }
+            // Ending the report stream also stops its reader thread.
+            group.cancelAll()
             if !ends.contains(.exited) {
                 try? await process.kill(SIGKILL)
             }
-            // Ending the report stream also stops its reader thread.
-            group.cancelAll()
             for await end in group {
                 ends.append(end)
             }
             let reported = ends.contains { if case .reports(reported: true) = $0 { true } else { false } }
             switch first {
+            case .stopped:
+                return .stopped
             case .exited:
                 return .exited(reported: reported)
             case .waitFailed:
@@ -296,10 +298,11 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         case stalled
     }
 
-    /// Reads lines on a dedicated thread until EOF, a read error, no input
-    /// for `timeout`, or the stream's termination (its consumer was
-    /// cancelled), then closes `descriptor`. Only that thread closes it, so
-    /// its number cannot be reused while it is still being read.
+    /// Reads a line stream on a dedicated thread.
+    ///
+    /// The reader closes `descriptor` on EOF, a read error, an inactivity timeout or
+    /// cancellation. Only the reader closes it so the descriptor cannot be reused
+    /// during a read.
     static func lines(from descriptor: Int32, timeout: Duration) -> AsyncStream<LineEvent> {
         AsyncStream { continuation in
             // Termination closes the write end, which wakes the thread's poll.
@@ -382,10 +385,11 @@ final class ComposeGuestPortSource: ComposePortSource, @unchecked Sendable {
         return bindings.mapValues(target(for:))
     }
 
-    /// Chooses where to connect for a port published on `addresses`. A
-    /// wildcard binding also listens on loopback; otherwise loopback is
-    /// preferred over an address on the machine's network, so one port bound
-    /// to several addresses resolves the same way every time.
+    /// Chooses where to connect for a port published on `addresses`.
+    ///
+    /// A wildcard binding also listens on loopback; otherwise loopback is preferred
+    /// over an address on the machine's network, so one port bound to several
+    /// addresses resolves the same way every time.
     static func target(for addresses: [String]) -> String {
         func rank(_ address: String) -> Int {
             switch address {

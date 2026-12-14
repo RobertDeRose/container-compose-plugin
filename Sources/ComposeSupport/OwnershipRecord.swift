@@ -3,16 +3,20 @@
 
 import Foundation
 
-/// A plugin-owned identity record, not a copy of the machine daemon's runtime state.
-public struct OwnershipRecord: Codable, Equatable, Sendable {
-    public let machineID: String
-    public let imageDigest: String
-    public let username: String
-    public let uid: UInt32
-    public let gid: UInt32
-    public let token: UUID
+/// Records the machine identity established on first boot.
+///
+/// The image and account fields detect configuration changes before boot.
+/// The random token distinguishes guests with identical configurations.
+package struct OwnershipRecord: Codable, Equatable, Sendable {
+    package let machineID: String
+    package let imageDigest: String
+    package let username: String
+    package let uid: UInt32
+    package let gid: UInt32
+    package let token: UUID
 
-    public init(machineID: String, imageDigest: String, username: String, uid: UInt32, gid: UInt32, token: UUID = UUID()) {
+    /// Creates an identity with a fresh token unless restoring an existing one.
+    package init(machineID: String, imageDigest: String, username: String, uid: UInt32, gid: UInt32, token: UUID = UUID()) {
         self.machineID = machineID
         self.imageDigest = imageDigest
         self.username = username
@@ -21,23 +25,36 @@ public struct OwnershipRecord: Codable, Equatable, Sendable {
         self.token = token
     }
 
-    public func matches(machineID: String, imageDigest: String, username: String, uid: UInt32, gid: UInt32) -> Bool {
+    /// Compares immutable machine fields.
+    ///
+    /// The caller checks the guest marker separately.
+    package func matches(machineID: String, imageDigest: String, username: String, uid: UInt32, gid: UInt32) -> Bool {
         self.machineID == machineID && self.imageDigest == imageDigest && self.username == username
             && self.uid == uid && self.gid == gid
     }
 
-    public var guestToken: String { token.uuidString.lowercased() }
+    /// The lowercase UUID string stored in the guest marker.
+    package var guestToken: String { token.uuidString.lowercased() }
 }
 
-public struct OwnershipStore: Sendable {
-    public let directory: URL
-    public var file: URL { directory.appendingPathComponent("machine.json") }
+/// Stores a machine identity under the container service's application root.
+package struct OwnershipStore: Sendable {
+    /// The directory shared with the machine initialization lock.
+    package let directory: URL
+    package var file: URL { directory.appendingPathComponent("machine.json") }
 
-    public init(appRoot: URL) {
+    /// Locates the state directory without creating it.
+    ///
+    /// - Parameter appRoot: The application root reported by the running service.
+    package init(appRoot: URL) {
         directory = appRoot.appendingPathComponent("plugin-state/compose", isDirectory: true)
     }
 
-    public func load() throws -> OwnershipRecord? {
+    /// Loads the machine identity recorded by the plugin.
+    ///
+    /// - Returns: The stored identity, or `nil` if the record is absent.
+    /// - Throws: A read or decoding error if the record cannot be loaded.
+    package func load() throws -> OwnershipRecord? {
         do {
             return try JSONDecoder().decode(OwnershipRecord.self, from: Data(contentsOf: file))
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
@@ -45,14 +62,16 @@ public struct OwnershipStore: Sendable {
         }
     }
 
-    public func saveNew(_ record: OwnershipRecord) throws {
+    /// Saves the initial identity while the caller holds the initialization lock.
+    ///
+    /// - Throws: An encoding or filesystem error, including an existing record.
+    ///   A permissions error can occur after the file has been written.
+    package func saveNew(_ record: OwnershipRecord) throws {
         try FileManager.default.createDirectory(
             at: directory,
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        // The caller holds the plugin's initialization lock. Do not overwrite
-        // an existing identity, even when the existing file cannot be decoded.
         let data = try JSONEncoder().encode(record)
         try data.write(to: file, options: .withoutOverwriting)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)

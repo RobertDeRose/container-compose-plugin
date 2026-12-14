@@ -233,12 +233,30 @@ struct ComposePortForwarderTests {
     func relayTargetsThePublishedAddress() {
         let configuration = ComposePortForwarder.relayConfiguration(address: "::1", port: 4000)
         #expect(configuration.executable == "/bin/bash")
-        #expect(configuration.arguments == ["-c", ComposePortForwarder.relayScript, "relay", "::1", "4000"])
+        #expect(configuration.arguments.suffix(3) == ["relay", "::1", "4000"])
         #expect(!configuration.terminal)
+    }
+
+    @Test(arguments: ["", "NO\n", "GO"])
+    func unconfirmedRelayNeverConnects(prefix: String) async throws {
+        let server = try TCPServer()
+        defer { server.close() }
+        let configuration = ComposePortForwarder.relayConfiguration(address: "127.0.0.1", port: server.port)
+        let input = Pipe()
+        try input.fileHandleForWriting.write(contentsOf: Data(prefix.utf8))
+        try input.fileHandleForWriting.close()
+        let relay = try IsolatedChild.spawn(configuration.executable, configuration.arguments, stdin: input.fileHandleForReading.fileDescriptor)
+        defer { relay.kill() }
+        let status = try #require(await relay.status(within: .seconds(3)))
+        #expect(status != 0)
+        // Even a short-lived connection would still be in the accept queue.
+        var listener = pollfd(fd: server.descriptor, events: Int16(POLLIN), revents: 0)
+        #expect(poll(&listener, 1, 0) == 0)
     }
 
     /// Runs the relay script with the host's bash and a host socat.
     private static func runRelay(port: UInt16, input: Data, halfClose: Bool) async throws -> (Data?, Bool) {
+        let hostSocat = try #require(Self.hostSocat)
         let configuration = ComposePortForwarder.relayConfiguration(address: "127.0.0.1", port: port)
         let stdin = try closeOnExecPipe()
         let stdout = try closeOnExecPipe()
@@ -256,7 +274,9 @@ struct ComposePortForwarderTests {
             if let writer { close(writer) }
             relay.kill()
         }
-        _ = input.withUnsafeBytes { write(stdin[1], $0.baseAddress, $0.count) }
+        let request = ComposeGuestBridge.activationLine + input
+        _ = fcntl(stdin[1], F_SETNOSIGPIPE, 1)
+        #expect(request.withUnsafeBytes { write(stdin[1], $0.baseAddress, $0.count) } == request.count)
         if halfClose {
             close(stdin[1])
             writer = nil
@@ -281,7 +301,7 @@ struct ComposePortForwarderTests {
         return (output, exited)
     }
 
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: hostSocat)))
+    @Test(.enabled(if: hostSocat != nil))
     func relayKeepsReadingAfterTheClientHalfCloses() async throws {
         let server = try TCPServer()
         defer { server.close() }
@@ -297,7 +317,7 @@ struct ComposePortForwarderTests {
     }
 
     private static func echoAfterEndOfInput(_ server: TCPServer) {
-        let connection = server.acceptOne()
+        guard let connection = server.acceptOne() else { return }
         defer { Darwin.close(connection) }
         var buffer = [UInt8](repeating: 0, count: 4096)
         var received = Data()
@@ -313,22 +333,24 @@ struct ComposePortForwarderTests {
 
     /// A close-delimited reply must end, and the relay exit, while the
     /// client still has its writing side open.
-    @Test(.enabled(if: FileManager.default.isExecutableFile(atPath: hostSocat)))
-    func relayEndsWhenTheServerCloses() async throws {
+    @Test(.enabled(if: hostSocat != nil), arguments: [false, true])
+    func relayEndsWhenTheServerCloses(serverFirst: Bool) async throws {
         let server = try TCPServer()
         defer { server.close() }
         let reply = Task {
             await ComposeGuestBridge.onThread {
-                let connection = server.acceptOne()
-                var buffer = [UInt8](repeating: 0, count: 64)
-                _ = read(connection, &buffer, buffer.count)
+                guard let connection = server.acceptOne() else { return }
+                if !serverFirst {
+                    var buffer = [UInt8](repeating: 0, count: 64)
+                    _ = read(connection, &buffer, buffer.count)
+                }
                 _ = "HTTP/1.0 200 OK\r\n\r\nbody".withCString { write(connection, $0, strlen($0)) }
                 Darwin.close(connection)
             }
         }
         let (output, exited) = try await Self.runRelay(
             port: server.port,
-            input: Data("GET / HTTP/1.0\r\n\r\n".utf8),
+            input: serverFirst ? Data() : Data("GET / HTTP/1.0\r\n\r\n".utf8),
             halfClose: false
         )
         await reply.value
@@ -336,7 +358,9 @@ struct ComposePortForwarderTests {
         #expect(exited)
     }
 
-    static let hostSocat = "/opt/homebrew/bin/socat"
+    static let hostSocat = ProcessInfo.processInfo.environment["PATH"]?.split(separator: ":")
+        .map { URL(fileURLWithPath: String($0)).appendingPathComponent("socat").path }
+        .first { FileManager.default.isExecutableFile(atPath: $0) }
 
     @Test
     func listenerServesBothLoopbackAddresses() async throws {
@@ -375,6 +399,54 @@ struct ComposePortForwarderTests {
 
     // MARK: Watcher outcomes
 
+    @Test
+    func shutdownDuringCreationSkipsWatcherStart() async throws {
+        let source = ComposeGuestPortSource(log: Logger(label: "test.watcher"))
+        let input = try ComposeRelayPipe()
+        let output = try ComposeRelayPipe()
+        let guestInput = input.takeReadEnd()
+        let guestOutput = output.takeWriteEnd()
+        let process = ScriptedClientProcess()
+        // Model a creation reply arriving after the forwarder began draining.
+        source.stopWatching()
+        let guest = ComposePipedProcess(process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
+        let outcome = try await source.startAndFollow(guest) { _ in Issue.record("Unexpected watcher report") }
+        #expect(outcome == .stopped)
+        #expect(await !process.started)
+        #expect(await process.signals.isEmpty)
+        #expect(await waitForPipePeerClosure(guestInput.fileDescriptor, events: POLLIN))
+        #expect(await waitForPipePeerClosure(guestOutput.fileDescriptor, events: POLLOUT))
+    }
+
+    @Test(arguments: [true, false])
+    func shutdownClosesWatcherPipesEvenWhenKillFails(stopBeforeRegistration: Bool) async throws {
+        let source = ComposeGuestPortSource(log: Logger(label: "test.watcher"))
+        let output = try closeOnExecPipe()
+        let lifeline = try closeOnExecPipe()
+        defer {
+            close(output[1])
+            close(lifeline[0])
+        }
+        let process = ScriptedClientProcess(killFails: true)
+        let reports = Reports()
+        _ = "ports 0.0.0.0/80\n".withCString { write(output[1], $0, strlen($0)) }
+        if stopBeforeRegistration { source.stopWatching() }
+        let watcher = Task {
+            await source.follow(process: process, reader: output[0], lifeline: lifeline[1]) { targets in
+                reports.record(targets)
+                source.stopWatching()
+            }
+        }
+        // The guest cannot exit until it sees EOF. Release its wait even if the check fails.
+        let closed = await waitForPipePeerClosure(lifeline[0], events: POLLIN)
+        await process.exit()
+        #expect(await watcher.value == .stopped)
+        #expect(closed)
+        #expect(await process.signals == [SIGKILL])
+        #expect(reports.values == (stopBeforeRegistration ? [] : [[80: "127.0.0.1"]]))
+        #expect(await waitForPipePeerClosure(output[1], events: POLLOUT))
+    }
+
     /// A watcher that reported and then went quiet is stalled, not a
     /// successful check, and is ended.
     @Test(.timeLimit(.minutes(1)))
@@ -388,7 +460,7 @@ struct ComposePortForwarderTests {
         let process = ScriptedClientProcess()
         _ = "ports 0.0.0.0/80\n".withCString { write(output[1], $0, strlen($0)) }
         let reports = Reports()
-        let outcome = await ComposeGuestPortSource.follow(
+        let outcome = await ComposeGuestPortSource(log: Logger(label: "test.watcher")).follow(
             process: process,
             reader: output[0],
             lifeline: lifeline[1],
@@ -413,7 +485,7 @@ struct ComposePortForwarderTests {
         close(output[1])
         await process.exit()
         let reports = Reports()
-        let outcome = await ComposeGuestPortSource.follow(
+        let outcome = await ComposeGuestPortSource(log: Logger(label: "test.watcher")).follow(
             process: process,
             reader: output[0],
             lifeline: lifeline[1],
@@ -434,7 +506,7 @@ struct ComposePortForwarderTests {
             close(lifeline[0])
         }
         let process = ScriptedClientProcess(waitFails: true)
-        let outcome = await ComposeGuestPortSource.follow(
+        let outcome = await ComposeGuestPortSource(log: Logger(label: "test.watcher")).follow(
             process: process,
             reader: output[0],
             lifeline: lifeline[1],
@@ -526,6 +598,24 @@ struct ComposePortForwarderTests {
         #expect(source.stopped)
     }
 
+    @Test
+    func stopReleasesThePublishedPortBeforeReturning() async throws {
+        let port = try TCPServer.freePort()
+        let source = ScriptedPortSource(states: [.running(containerID: "machine")], targets: [port: "127.0.0.1"])
+        let forwarder = Self.makeForwarder(source: source)
+        let running = Task { await forwarder.run() }
+        defer {
+            forwarder.stop()
+            running.cancel()
+        }
+        try await waitUntil { forwarder.forwardedPorts == [port] }
+        forwarder.stop()
+        let replacement = try ComposePortListener.bind(port: port) { close($0) }
+        defer { replacement.close() }
+        await running.value
+        #expect(forwarder.forwardedPorts.isEmpty)
+    }
+
     private static func makeForwarder(source: ScriptedPortSource) -> ComposePortForwarder {
         let log = Logger(label: "test.port-forwarder")
         return ComposePortForwarder(
@@ -538,7 +628,7 @@ struct ComposePortForwarderTests {
     }
 }
 
-/// Polls `condition` for up to five seconds. Shared by the forwarder tests.
+/// Polls the condition for up to five seconds.
 func waitUntil(_ condition: () async -> Bool) async throws {
     let deadline = ContinuousClock.now + .seconds(5)
     while !(await condition()) {
@@ -568,25 +658,29 @@ private final class Reports: @unchecked Sendable {
 /// tests.
 actor ScriptedClientProcess: ClientProcess {
     nonisolated let id = "scripted"
+    private(set) var started = false
     private let exitOn: Int32?
     private let closingOnExit: Int32?
     private let waitFails: Bool
+    private let killFails: Bool
     private(set) var signals: [Int32] = []
     private var exited = false
     private var descriptorClosed = false
     private var waiters: [CheckedContinuation<Int32, Never>] = []
 
-    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, waitFails: Bool = false) {
+    init(exitOn: Int32? = SIGKILL, closingOnExit: Int32? = nil, waitFails: Bool = false, killFails: Bool = false) {
         self.exitOn = exitOn
         self.closingOnExit = closingOnExit
         self.waitFails = waitFails
+        self.killFails = killFails
     }
 
-    func start() async throws {}
+    func start() async throws { started = true }
     func resize(_ size: Terminal.Size) async throws {}
 
     func kill(_ signal: Int32) async throws {
         signals.append(signal)
+        if killFails { throw ContainerizationError(.interrupted, message: "signal delivery failed") }
         if signal == exitOn {
             exit()
         }
@@ -622,9 +716,9 @@ actor ScriptedClientProcess: ClientProcess {
     }
 }
 
-/// A port source whose machine states are scripted and whose watchers end
-/// when the test says so. Once the states are used up, the state check
-/// parks until the forwarder stops.
+/// A port source whose machine states are scripted and whose watchers end when the test says so.
+///
+/// Once the states are used up, the state check parks until the forwarder stops.
 private final class ScriptedPortSource: ComposePortSource, @unchecked Sendable {
     private let lock = NSLock()
     private var states: [ComposePortForwarder.MachineState]
@@ -699,11 +793,10 @@ private final class AcceptedPeers: @unchecked Sendable {
     var values: [Bool] { lock.withLock { peers } }
 }
 
-/// A blocking IPv4 loopback listener on an ephemeral port.
-/// A child that inherits only the given stdio. Foundation's `Process` passes
-/// on every inheritable descriptor, so a pipe end another test is about to
-/// close can stay open in its child, and an EOF that test waits for never
-/// comes.
+/// A child process that inherits only its specified standard streams.
+///
+/// Leaking a descriptor across a concurrent spawn can prevent another test from
+/// seeing EOF.
 struct IsolatedChild: Sendable {
     let pid: pid_t
 
@@ -801,6 +894,7 @@ func closeOnExecPipe() throws -> [Int32] {
     return descriptors
 }
 
+/// A blocking IPv4 loopback listener on an ephemeral port.
 private struct TCPServer: Sendable {
     let descriptor: Int32
     let port: UInt16
@@ -833,15 +927,17 @@ private struct TCPServer: Sendable {
         return server.port
     }
 
-    /// Accepts a connection that a process spawned by a concurrent test
-    /// cannot inherit, so closing it reaches the peer. Darwin has no
-    /// accept4, so a spawn between the two calls can still inherit it;
+    /// Accepts a connection that a process spawned by a concurrent test cannot inherit, so closing it reaches the peer.
+    ///
+    /// Darwin has no accept4, so a spawn between the two calls can still inherit it;
     /// tests spawn with POSIX_SPAWN_CLOEXEC_DEFAULT, which passes only stdio.
-    func acceptOne() -> Int32 {
+    func acceptOne() -> Int32? {
+        // A broken startup handshake must fail the test instead of blocking accept.
+        var listener = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+        guard poll(&listener, 1, 5_000) == 1 else { return nil }
         let connection = accept(descriptor, nil, nil)
-        if connection >= 0 {
-            _ = fcntl(connection, F_SETFD, FD_CLOEXEC)
-        }
+        guard connection >= 0 else { return nil }
+        _ = fcntl(connection, F_SETFD, FD_CLOEXEC)
         return connection
     }
 

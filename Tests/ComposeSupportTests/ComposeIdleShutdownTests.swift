@@ -8,138 +8,88 @@ import Testing
 struct ComposeIdleShutdownTests {
     @Test
     func disabledByDefault() throws {
-        let result = try runScript(
-            dockerScript: "#!/bin/sh\nexit 0\n",
-            dateScript: "#!/bin/sh\nprintf '601\\n'\n",
-            timeout: "0",
-            runOnce: false
-        )
-
-        #expect(result.status == 0)
-        #expect(result.systemctlOutput.isEmpty)
+        #expect(try runScript(timeout: "0").isEmpty)
     }
 
     @Test
     func powersOffAfterTenMinutesWithoutContainers() throws {
-        let result = try runScript(
-            dockerScript: "#!/bin/sh\nexit 0\n",
-            dateScript: """
-                #!/bin/sh
-                count=$(cat "$COMPOSE_IDLE_SHUTDOWN_DATE_STATE")
-                if [ "$count" -eq 0 ]; then
-                    printf '0\\n'
-                else
-                    printf '601\\n'
-                fi
-                printf '%s\\n' "$((count + 1))" > "$COMPOSE_IDLE_SHUTDOWN_DATE_STATE"
-                """,
-            timeout: "600",
-            runOnce: false
-        )
-
-        #expect(result.status == 0)
-        #expect(result.systemctlOutput == "poweroff --no-wall\n")
+        #expect(try runScript() == "600 poweroff --no-wall\n")
     }
 
-    @Test
-    func doesNotPowerOffWhileAContainerIsRunning() throws {
-        let result = try runScript(
-            dockerScript: "#!/bin/sh\nprintf 'container-id\\n'\n",
-            dateScript: "#!/bin/sh\nprintf '601\\n'\n",
-            timeout: "600",
-            runOnce: true
-        )
-
-        #expect(result.status == 0)
-        #expect(result.systemctlOutput.isEmpty)
+    @Test(arguments: ["container", "client", "daemon-error", "socket-error", "final-client", "final-container", "final-daemon-error"])
+    func activityOrAnInconclusiveProbeResetsTheEntireTimer(scenario: String) throws {
+        // Activity at 600s clears the timer. The next clean sample at
+        // 1200s starts a new interval, so poweroff is first valid at 1800s.
+        #expect(try runScript(scenario: scenario) == "1800 poweroff --no-wall\n")
     }
 
-    @Test
-    func connectedDockerClientPreventsShutdown() throws {
-        let result = try runScript(
-            dockerScript: "#!/bin/sh\nexit 0\n",
-            dateScript: "#!/bin/sh\nprintf '0\\n'\n",
-            unixSocketsContent: "00000000: 00000003 00000000 00000000 0001 03 123 /etc/docker/docker.sock\\n",
-            timeout: "600",
-            runOnce: true
-        )
-
-        #expect(result.status == 0)
-        #expect(result.systemctlOutput.isEmpty)
-    }
-
-    private struct ScriptResult {
-        let status: Int32
-        let systemctlOutput: String
-    }
-
-    private func runScript(
-        dockerScript: String,
-        dateScript: String,
-        unixSocketsContent: String = "",
-        timeout: String,
-        runOnce: Bool
-    ) throws -> ScriptResult {
+    private func runScript(scenario: String = "idle", timeout: String = "600") throws -> String {
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let script = root.appendingPathComponent(
-            "machine-image/container-compose-idle-shutdown"
-        )
-        let temp = FileManager.default.temporaryDirectory
-            .appendingPathComponent("compose-idle-shutdown-\(UUID().uuidString)")
+        let script = root.appendingPathComponent("machine-image/container-compose-idle-shutdown")
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("compose-idle-shutdown-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let docker = temp.appendingPathComponent("docker")
-        let date = temp.appendingPathComponent("date")
-        let systemctl = temp.appendingPathComponent("systemctl")
-        let systemctlLog = temp.appendingPathComponent("systemctl.log")
-        let dateState = temp.appendingPathComponent("date.state")
-        let unixSockets = temp.appendingPathComponent("unix")
-
-        try Data(dockerScript.utf8).write(to: docker)
-        try Data(dateScript.utf8).write(to: date)
-        try Data(unixSocketsContent.utf8).write(to: unixSockets)
-        try Data("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$COMPOSE_IDLE_SHUTDOWN_SYSTEMCTL_LOG\"\n".utf8)
-            .write(to: systemctl)
-        try Data("0\n".utf8).write(to: dateState)
-        for url in [docker, date, systemctl] {
-            try FileManager.default.setAttributes(
-                [.posixPermissions: NSNumber(value: 0o755)],
-                ofItemAtPath: url.path
-            )
-        }
-
-        var environment = ProcessInfo.processInfo.environment
-        environment["COMPOSE_IDLE_SHUTDOWN_DOCKER_BIN"] = docker.path
-        environment["COMPOSE_IDLE_SHUTDOWN_DATE_BIN"] = date.path
-        environment["COMPOSE_IDLE_SHUTDOWN_UNIX_SOCKETS_FILE"] = unixSockets.path
-        environment["COMPOSE_IDLE_SHUTDOWN_SYSTEMCTL_BIN"] = systemctl.path
-        environment["COMPOSE_IDLE_SHUTDOWN_SLEEP_BIN"] = "/bin/sleep"
-        environment["COMPOSE_IDLE_SHUTDOWN_IDLE_SECONDS"] = timeout
-        environment["COMPOSE_IDLE_SHUTDOWN_INTERVAL_SECONDS"] = "0"
-        environment["COMPOSE_IDLE_SHUTDOWN_SYSTEMCTL_LOG"] = systemctlLog.path
-        environment["COMPOSE_IDLE_SHUTDOWN_DATE_STATE"] = dateState.path
-        if runOnce {
-            environment["COMPOSE_IDLE_SHUTDOWN_RUN_ONCE"] = "1"
-        }
-
-        let status = try runShell(script.path, environment: environment)
-
-        let output =
-            FileManager.default.fileExists(atPath: systemctlLog.path)
-            ? try String(contentsOf: systemctlLog, encoding: .utf8)
-            : ""
-        return ScriptResult(status: status, systemctlOutput: output)
+        // Source the unmodified watcher so fake sleep can advance the same
+        // shell's clock and abort a broken loop without leaving a child behind.
+        let fixture = temp.appendingPathComponent("fixture.sh")
+        let harness = #"""
+            tick=0
+            clock() { echo "$tick"; }
+            advance() {
+                tick=$((tick + 600))
+                [ "$tick" -le 1800 ] || exit 42
+            }
+            record() { printf '%s %s\n' "$tick" "$*" >> "$LOG"; }
+            probe() {
+                sockets=$COMPOSE_IDLE_SHUTDOWN_UNIX_SOCKETS_FILE
+                : > "$sockets"
+                [ "$tick" = 600 ] || return 0
+                # Docker runs in a subshell. Remember a second probe at
+                # the same tick across command substitutions.
+                phase=
+                if [ -f "$SEEN" ]; then phase=final-; fi
+                : > "$SEEN"
+                case "$SCENARIO" in
+                    "$phase"container) echo container-id ;;
+                    "$phase"client) printf '00000000: 00000003 00000000 00000000 0001 03 123 /etc/docker/docker.sock\n' > "$sockets" ;;
+                    "$phase"daemon-error) return 1 ;;
+                    socket-error) rm "$sockets" ;;
+                esac
+                return 0
+            }
+            . "$WATCHER"
+            """#
+        try Data(harness.utf8).write(to: fixture)
+        let log = temp.appendingPathComponent("systemctl.log")
+        try Data().write(to: log)
+        let environment = [
+            "PATH": "/usr/bin:/bin",
+            "WATCHER": script.path,
+            "LOG": log.path,
+            "SCENARIO": scenario,
+            "SEEN": temp.appendingPathComponent("seen").path,
+            "COMPOSE_IDLE_SHUTDOWN_DOCKER_BIN": "probe",
+            "COMPOSE_IDLE_SHUTDOWN_DATE_BIN": "clock",
+            "COMPOSE_IDLE_SHUTDOWN_UNIX_SOCKETS_FILE": temp.appendingPathComponent("unix").path,
+            "COMPOSE_IDLE_SHUTDOWN_SYSTEMCTL_BIN": "record",
+            "COMPOSE_IDLE_SHUTDOWN_SLEEP_BIN": "advance",
+            "COMPOSE_IDLE_SHUTDOWN_IDLE_SECONDS": timeout,
+        ]
+        let status = try runShell(fixture.path, environment: environment)
+        try #require(status == 0)
+        return try String(contentsOf: log, encoding: .utf8)
     }
 
-    /// Runs the script with `/bin/sh` and returns its exit code, or -1 if a
-    /// signal ended it. On macOS the plugin tests run in this process, and
-    /// Foundation's `Process` passes every inheritable descriptor to its
-    /// child, so a socket one of them has just accepted could stay open in
-    /// the shell. The child gets only stdio from /dev/null instead.
+    /// Runs the script with `/bin/sh` and returns its exit code, or -1 if a signal ended it.
+    ///
+    /// On macOS the plugin tests run in this process, and Foundation's `Process`
+    /// passes every inheritable descriptor to its child, so a socket one of them has
+    /// just accepted could stay open in the shell. The child gets only stdio from
+    /// /dev/null instead.
     private func runShell(_ path: String, environment: [String: String]) throws -> Int32 {
         #if os(macOS)
         var actions: posix_spawn_file_actions_t?

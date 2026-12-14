@@ -21,16 +21,16 @@ client of the host's public machine and process APIs.
 
 ## Features
 
-- **Unmodified Docker Compose.** Every Compose subcommand, flag, and file format
-  works because the real `docker compose` runs the project inside the machine.
+- **Docker Compose in the guest.** The guest CLI handles Compose files,
+  flags and subcommands supported by its installed version. Host options and
+  paths follow the plugin rules below.
 - **One persistent machine.** All projects share a machine named `compose`.
-  Images, named volumes, networks, and build cache survive `compose down` and
-  machine shutdowns.
+  Its disk keeps images, named volumes and build cache across VM restarts.
 - **Your home directory, same path.** The machine mounts your macOS home
   directory read-write at the same path, so relative and absolute bind mounts
   under it work unchanged.
 - **Published ports on `localhost`.** TCP ports a container publishes are
-  mirrored onto `127.0.0.1` and `::1`, as Docker Desktop does.
+  mirrored to free localhost ports when the Docker userland proxy is active.
 - **A Docker socket for host tools.** `container compose --socket-path` gives
   the `docker` CLI, IDEs, and Testcontainers a `DOCKER_HOST` that talks to the
   machine's daemon.
@@ -191,12 +191,10 @@ and refuses to overwrite any other plugin at that path.
 make install                       # from source, after git pull
 ```
 
-Upgrading replaces only the plugin files. The machine, its Docker data, and
-the plugin's state are untouched. To uninstall, stop the background forwarder,
-then remove the directory that `container compose --install-path` prints, or
-`brew uninstall container-compose-plugin`. Removing the plugin does not
-delete the machine. See [operations and recovery](docs/operations.md) for the
-full procedure.
+Upgrading leaves the machine and Docker data intact. Run
+`container compose --socket-path` to replace an older forwarder. For removal,
+follow the [uninstall steps for your installation method](docs/operations.md#removing-the-plugin).
+The Homebrew and mise wrappers can register the plugin again if left installed.
 
 ### Shell completions
 
@@ -243,8 +241,12 @@ A few rules apply to every command:
 
 ### Managing the machine
 
-`compose down` stops containers but leaves the VM running. The native machine
-commands manage the VM itself:
+By default, [`compose down`](https://docs.docker.com/reference/cli/docker/compose/down/)
+removes project containers and networks, including the default network. Named
+volumes remain unless you pass `--volumes`. External networks and volumes
+remain in either case. The command leaves the VM running.
+
+Use the native machine commands to stop the VM while preserving its disk.
 
 ```bash
 container machine ls
@@ -264,15 +266,14 @@ container compose ps
 ```
 
 Native machine deletion is destructive: it removes all Docker data, including
-named volumes. Never use it as an install or upgrade step.
+named volumes. Never use it as an install or upgrade step. After intentional
+deletion, [set aside the retained ownership record](docs/operations.md#after-intentional-machine-deletion)
+before creating a replacement.
 
 ## Configuration
 
-The plugin reads its section from the host's existing configuration files. The
-app-root `config/config.toml` and install-root `etc/container/config.toml` are
-both consulted through the host's own loader, including its environment
-variable support. `container system status --format json` reports their
-paths.
+Edit `${XDG_CONFIG_HOME:-$HOME/.config}/container/config.toml`. Add or update
+the Compose section in that file.
 
 ```toml
 [plugin.compose]
@@ -287,11 +288,26 @@ idle-shutdown-seconds = 600
 | `memory` | `"4gb"` | Memory for a machine the plugin creates. At least 1 GB. |
 | `idle-shutdown-seconds` | `0` | Power the machine off after Docker has been idle this long. `0` disables it. |
 
-A positive idle timeout takes effect on the next Compose invocation. Running
-containers, connected Docker API clients, and failed activity probes keep the
-machine up or reset the timer. The watcher samples the timeout, so it is a
-best-effort policy rather than an exact deadline, and a running but idle
-application container counts as activity.
+At service start, `container` copies the user settings into a read-only
+snapshot. The plugin reads `<app-root>/config/config.toml` first, then
+`<install-root>/etc/container/config.toml` for defaults. Find both roots
+with `container system status --format json`.
+
+After editing, schedule a restart when it is safe to interrupt host workloads.
+Then run a forwarded command from a project under your home directory to
+apply the idle policy, including changes back to `0`.
+
+```bash
+container system stop
+container system start
+container compose ps
+```
+
+The watcher samples activity once a minute. A running container, a connected
+Docker API client or a failed probe resets the timer. The timeout is a minimum
+idle period. Every preparation requires valid TOML and a nonnegative idle
+timeout. The plugin validates CPU and memory settings only when creating
+a machine. Invalid creation defaults do not prevent reuse.
 
 The guest image can be overridden with `CONTAINER_COMPOSE_MACHINE_IMAGE` for a
 machine that has not been created yet, for example to test a local build:
@@ -307,15 +323,14 @@ Changing the image does not rebuild an existing machine.
 
 ### Published ports on localhost
 
-While the plugin's background forwarder is running, TCP ports that containers
-publish are also reachable on macOS `localhost`, both `127.0.0.1` and `::1`.
-`container compose` starts the forwarder, and so does `--socket-path`.
-Forwarding begins within a few seconds of a container starting and stops when
+Forwarded Compose commands and `--socket-path` try to start the background
+forwarder. Within a few seconds of a publish it normally listens on
+`127.0.0.1` and `::1`. If IPv6 is unavailable it can use IPv4 alone. A
+conflict on either address skips the entire port. Forwarding stops when
 the port disappears or the machine stops.
 
-- Ports are mirrored only on loopback, never onto your LAN. For ports below
-  1024, which an unprivileged user can bind only on all interfaces, the
-  forwarder binds the wildcard address and rejects non-local peers.
+- Only loopback clients are served. If macOS refuses a loopback bind below
+  1024, the forwarder binds the wildcard address and rejects non-local peers.
 - A port that another program on the Mac already holds is skipped so that
   `localhost` traffic never splits between two programs. AirPlay Receiver's
   `5000` and `7000` are common examples. The skip is logged once and retried
@@ -324,8 +339,9 @@ the port disappears or the machine stops.
 - Discovery reads the guest's `docker-proxy` processes, so it requires the
   Docker userland proxy, which is enabled by default.
 
-Published ports stay reachable through the machine's address as well. The
-plugin neither installs DNS configuration nor adds wildcard project aliases.
+Direct access through the machine IP requires a publish on that interface
+or a wildcard address. A publish limited to guest loopback is available
+through the forwarder but unreachable through the machine IP.
 
 ### Host Docker socket
 
@@ -334,14 +350,20 @@ home directory:
 
 ```bash
 # ~/.zshrc
-export DOCKER_HOST="$(container compose --socket-path)"
+compose_socket="$(container compose --socket-path)" &&
+    export DOCKER_HOST="$compose_socket"
 ```
 
-`--socket-path` prints `unix://$HOME/.local/run/docker.socket`. If no
-forwarder from the installed plugin is listening there, it starts one in the
-background. It does not contact the container services or boot the machine, so
-it is cheap enough for a shell profile. A forwarder started by an older plugin
-build is replaced, which is how upgrades take effect.
+`--socket-path` prints `unix://$HOME/.local/run/docker.socket`. The host
+contacts the API server for plugin discovery. The launcher probes the socket
+and starts or replaces a recognized forwarder as needed. It leaves an
+unrecognized listener alone. The background watcher checks machine state.
+None of these steps boots a stopped machine.
+
+The launcher can print a URL even on failure. The example checks the exit
+status and leaves `DOCKER_HOST` unchanged if startup fails. Top-level plugin
+help, version, completions and installation-path queries do not launch the
+forwarder.
 
 The machine boots on the first Docker request, so idle shutdown still applies.
 If the machine cannot be prepared, clients receive a Docker API error that says
@@ -350,12 +372,8 @@ host clients resolve inside the machine, so bind mounts work for paths under
 your home directory.
 
 The forwarder logs to `~/Library/Logs/container-compose/docker-socket.log`.
-When replaced or sent SIGTERM it releases the socket at once and exits after
-open connections finish, so a running `logs -f` is not cut off. To stop it:
-
-```bash
-kill "$(head -1 ~/.local/run/docker.socket.lock)"
-```
+To [stop the forwarder](docs/operations.md#stopping-the-forwarder), verify the
+live lock holder first. A released lock file can contain an unrelated PID.
 
 For direct Docker administration inside the guest:
 
@@ -376,11 +394,10 @@ container machine run -n compose --root env \
    touched the machine yet.
 3. It starts the background forwarder if one is not already running.
 4. Under a per-plugin initialization lock it inspects the `compose` machine.
-   On first use it creates one from the pinned guest image; otherwise it
-   verifies that the machine's immutable configuration and guest ownership
-   token match its own record and refuses anything ambiguous.
-5. It boots the machine if needed, waits for its address and for Docker, and
-   applies the configured idle timeout.
+   On first use it creates one from the selected image. For an existing
+   machine it checks the immutable configuration against the ownership record.
+5. After boot it establishes or verifies the guest token, waits for the
+   machine address and Docker, then applies the idle timeout.
 6. It releases the lock and runs `docker compose` as a guest process, relaying
    stdin, stdout, stderr, terminal size, and signals. The lock covers
    initialization only, so independent projects run concurrently.
@@ -394,7 +411,7 @@ container machine run -n compose --root env \
 | `Sources/ContainerCompose/Compatibility` | A small client layer over the host's existing process routes. It carries descriptor ownership, cancellable reply waits, and bounded guest process termination locally so no patched host is required. |
 | `Sources/ComposeSupport` | Portable pieces with no Apple dependencies: the ownership record store and cancellable callback waits. These build and test on Linux too. |
 | `machine-image` | The guest image. Debian with pinned Docker Engine, Compose, and Buildx packages, plus the systemd idle-shutdown service. |
-| `scripts` | Staging, installation, packaging, and the installer's own test. |
+| `scripts` | Staging, installation, packaging, releases and [shell tests](docs/testing.md#shell-tests). |
 | `Tests/ComposePluginTests` | macOS tests for the plugin library, including the forwarders and process lifecycle. |
 | `Tests/ComposeSupportTests` | Portable tests, including the real idle-shutdown script run against fake commands. |
 | `docs` | Architecture, operations, and testing references. |
@@ -438,10 +455,10 @@ plugin reports that rather than editing daemon state.
 The image is built from `machine-image/` and published for `linux/arm64` to
 `ghcr.io/robertderose/container-compose-machine`. The plugin pins its default
 by digest in `ComposeConfiguration.defaultImage`, and the host pulls it when
-the machine is first created. The `Machine image` GitHub Actions workflow
-publishes on pushes to `main` that change `machine-image/` (tagged `edge`), on
-`v*` tags (tagged with the version), and manually for any branch. Every image
-is also tagged `sha-<commit>`, and the run summary prints the digest to pin.
+the machine is first created. Branch builds tag the image `sha-` followed by
+the first 12 commit characters. Default-branch builds also publish `edge`.
+A `v*` release tags the pinned digest with the version and `latest` without
+rebuilding it or adding another commit tag.
 
 ### Further reading
 

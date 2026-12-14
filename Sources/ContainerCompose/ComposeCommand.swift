@@ -9,8 +9,9 @@ import Foundation
 import Logging
 import SystemPackage
 
-public struct ComposeCommand: AsyncParsableCommand {
-    public static let configuration = CommandConfiguration(
+/// Parses host options and forwards the remaining arguments unchanged to Compose.
+package struct ComposeCommand: AsyncParsableCommand {
+    package static let configuration = CommandConfiguration(
         commandName: "compose",
         abstract: "Run Docker Compose inside a persistent container machine",
         usage: "container compose [--completions <bash|zsh|fish> | --install-path | --socket-path | <subcommand> ...]",
@@ -24,7 +25,8 @@ public struct ComposeCommand: AsyncParsableCommand {
               container compose exec api sh
               container compose version
               container machine stop compose
-              export DOCKER_HOST="$(container compose --socket-path)"
+              compose_socket="$(container compose --socket-path)" &&
+                  export DOCKER_HOST="$compose_socket"
             """,
         version: ComposeVersion.current
     )
@@ -60,9 +62,12 @@ public struct ComposeCommand: AsyncParsableCommand {
     )
     var arguments: [String] = []
 
-    public init() {}
+    package init() {}
 
-    public func run() async throws {
+    /// Handles a host request or propagates the guest command's exit status.
+    ///
+    /// - Throws: A validation or runtime error, or the forwarded command's exit code.
+    package func run() async throws {
         try await run(compose: Self.runCompose)
     }
 
@@ -105,9 +110,11 @@ public struct ComposeCommand: AsyncParsableCommand {
         throw ArgumentParser.ExitCode(try await compose(arguments))
     }
 
-    /// Returns the Docker endpoint after starting its forwarder. The endpoint
-    /// is printed even when the forwarder fails, so a shell profile still
-    /// exports it and a later `--socket-path` can repair the forwarder.
+    /// Publishes the host endpoint without booting the guest.
+    ///
+    /// Startup failures also print the endpoint. Callers must check the exit status.
+    ///
+    /// - Throws: A launcher error if the socket could not be started.
     private static func publishSocket() throws -> String {
         let endpoint = ComposeSocketEndpoint()
         do {
@@ -125,23 +132,17 @@ public struct ComposeCommand: AsyncParsableCommand {
         // The user command's guest context is settled here, once, before the
         // machine is touched: a directory outside the home mount fails
         // without booting anything, and machine readiness never depends on it.
-        let homeDirectory = FilePath(FileManager.default.homeDirectoryForCurrentUser.path)
-        let currentDirectory = FilePath(FileManager.default.currentDirectoryPath)
-        let workingDirectory = try ComposeEnvironment.workingDirectory(
-            currentDirectory: currentDirectory,
-            homeDirectory: homeDirectory
-        )
-        let environment = try ComposeEnvironment.make(
+        let environment = try ComposeEnvironment(
             hostEnvironment: ProcessInfo.processInfo.environment,
-            homeDirectory: homeDirectory,
-            workingDirectory: currentDirectory
+            homeDirectory: FilePath(FileManager.default.homeDirectoryForCurrentUser.path),
+            currentDirectory: FilePath(FileManager.default.currentDirectoryPath)
         )
         // The forwarder also mirrors published ports onto localhost, so start
         // it for Compose users who never export DOCKER_HOST.
         do {
             try ComposeSocketLauncher.ensureRunning()
         } catch {
-            log.warning("Docker socket forwarder is unavailable; published ports stay on the machine address", metadata: ["error": "\(error)"])
+            log.warning("Docker socket forwarder is unavailable; localhost forwarding may be unavailable", metadata: ["error": "\(error)"])
         }
         let processRunner = ComposeProcessRunner()
         let manager = ComposeMachineManager(processRunner: processRunner)
@@ -152,7 +153,6 @@ public struct ComposeCommand: AsyncParsableCommand {
             snapshot: snapshot,
             arguments: arguments,
             environment: environment,
-            workingDirectory: workingDirectory,
             log: log
         )
     }

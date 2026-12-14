@@ -11,7 +11,7 @@ case "$version" in '' | *[!a-zA-Z0-9._-]*)
     ;;
 esac
 file=Sources/ContainerCompose/ComposeVersion.swift
-updated=$(sed "s/\(public static let current = \)\"[^\"]*\"/\1\"$version\"/" "$file")
+updated=$(sed "s/\(static let current = \)\"[^\"]*\"/\1\"$version\"/" "$file")
 grep -q "current = \"$version\"" <<<"$updated" || {
     echo "Version line not found in $file" >&2
     exit 1

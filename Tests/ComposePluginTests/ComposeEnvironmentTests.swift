@@ -12,18 +12,18 @@ import Testing
 struct ComposeEnvironmentTests {
     @Test
     func hostSSHAgentIsNotForwardedToComposeEnvironment() throws {
-        let environment = try ComposeEnvironment.make(
+        let environment = try ComposeEnvironment(
             hostEnvironment: [
                 "SSH_AUTH_SOCK": "/private/tmp/agent.sock",
                 "GIT_SSH_COMMAND": "ssh -A",
                 "PATH": "/host/bin",
             ],
             homeDirectory: FilePath("/Users/tester"),
-            workingDirectory: FilePath("/Users/tester/project")
+            currentDirectory: FilePath("/Users/tester/project")
         )
-        #expect(environment["SSH_AUTH_SOCK"] == nil)
-        #expect(environment["GIT_SSH_COMMAND"] == nil)
-        #expect(environment["PATH"] != "/host/bin")
+        #expect(environment.variables["SSH_AUTH_SOCK"] == nil)
+        #expect(environment.variables["GIT_SSH_COMMAND"] == nil)
+        #expect(environment.variables["PATH"] != "/host/bin")
     }
 
     @Test
@@ -36,27 +36,30 @@ struct ComposeEnvironmentTests {
 
     @Test
     func workingDirectoryMustBeVisibleInMachine() throws {
-        let cwd = try ComposeEnvironment.workingDirectory(
-            currentDirectory: FilePath("/Users/tester/project"),
-            homeDirectory: FilePath("/Users/tester")
+        let cwd = try ComposeEnvironment(
+            hostEnvironment: [:],
+            homeDirectory: FilePath("/Users/tester"),
+            currentDirectory: FilePath("/Users/tester/other/../project")
         )
 
-        #expect(cwd == "/Users/tester/project")
+        #expect(cwd.workingDirectory == "/Users/tester/project")
+        #expect(cwd.variables["PWD"] == cwd.workingDirectory)
     }
 
     @Test
     func workingDirectoryOutsideHomeIsRejected() {
         #expect(throws: ContainerizationError.self) {
-            try ComposeEnvironment.workingDirectory(
-                currentDirectory: FilePath("/private/tmp/project"),
-                homeDirectory: FilePath("/Users/tester")
+            _ = try ComposeEnvironment(
+                hostEnvironment: [:],
+                homeDirectory: FilePath("/Users/tester"),
+                currentDirectory: FilePath("/private/tmp/project")
             )
         }
     }
 
     @Test
     func environmentUsesInnerDockerEndpointAndPreservesComposeValues() throws {
-        let environment = try ComposeEnvironment.make(
+        let environment = try ComposeEnvironment(
             hostEnvironment: [
                 "COMPOSE_PROJECT_NAME": "demo",
                 "DOCKER_HOST": "unix:///host/docker.sock",
@@ -68,18 +71,18 @@ struct ComposeEnvironmentTests {
                 "USER_SETTING": "kept",
             ],
             homeDirectory: FilePath("/Users/tester"),
-            workingDirectory: FilePath("/Users/tester/project")
+            currentDirectory: FilePath("/Users/tester/project")
         )
 
-        #expect(environment["COMPOSE_PROJECT_NAME"] == "demo")
-        #expect(environment["USER_SETTING"] == "kept")
-        #expect(environment["DOCKER_HOST"] == "unix:///etc/docker/docker.sock")
-        #expect(environment["DOCKER_CONTEXT"] == nil)
-        #expect(environment["DOCKER_TLS_VERIFY"] == nil)
-        #expect(environment["DOCKER_CONFIG"] == "/root/.docker")
-        #expect(environment["SSH_AUTH_SOCK"] == nil)
-        #expect(environment["TMPDIR"] == "/tmp")
-        #expect(environment["HOME"] == "/Users/tester")
-        #expect(environment["PWD"] == "/Users/tester/project")
+        #expect(environment.variables["COMPOSE_PROJECT_NAME"] == "demo")
+        #expect(environment.variables["USER_SETTING"] == "kept")
+        #expect(environment.variables["DOCKER_HOST"] == "unix:///etc/docker/docker.sock")
+        #expect(environment.variables["DOCKER_CONTEXT"] == nil)
+        #expect(environment.variables["DOCKER_TLS_VERIFY"] == nil)
+        #expect(environment.variables["DOCKER_CONFIG"] == "/root/.docker")
+        #expect(environment.variables["SSH_AUTH_SOCK"] == nil)
+        #expect(environment.variables["TMPDIR"] == "/tmp")
+        #expect(environment.variables["HOME"] == "/Users/tester")
+        #expect(environment.variables["PWD"] == "/Users/tester/project")
     }
 }

@@ -22,10 +22,9 @@ local linters = new Mapping<String, Step> {
   ["shellcheck"] = Builtins.shellcheck
   ["shfmt"] = Builtins.shfmt
   // Swift comes from Xcode, as for the build; the rules are in .swift-format.
-  // Like `make lint`, warnings are reported without failing the check.
   ["swift_format"] = new Step {
     glob = List("**/*.swift")
-    check = "swift format lint {{ files }}"
+    check = "swift format lint --strict {{ files }}"
     fix = "swift format --in-place {{ files }}"
   }
   ["tombi"] = Builtins.tombi
