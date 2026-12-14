@@ -16,17 +16,15 @@ import XPC
 @Suite("Compose process lifecycle")
 struct ComposeProcessLifecycleTests {
     @Test
-    func startupFailurePreservesTheOriginalError() async {
-        // A regression in signal cleanup aborts the process before the catch runs.
-        await #expect(processExitsWith: .success) {
-            let process = MockClientProcess(startFails: true)
-            do {
-                _ = try await ComposeProcessIO.withoutStreams.handleProcess(process: process, log: Logger(label: "test.start"))
-                exit(1)
-            } catch let error as ContainerizationError {
-                guard error.isCode(.interrupted), await process.recordedSignals() == [SIGTERM, SIGKILL] else { exit(1) }
-            }
+    func startupFailurePreservesTheOriginalError() async throws {
+        let process = MockClientProcess(startFails: true)
+        do {
+            _ = try await ComposeProcessIO.withoutStreams.handleProcess(process: process, log: Logger(label: "test.start"))
+            Issue.record("A failed startup was reported as success")
+        } catch let error as ContainerizationError {
+            #expect(error.isCode(.interrupted))
         }
+        #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
     }
 
     @Test
