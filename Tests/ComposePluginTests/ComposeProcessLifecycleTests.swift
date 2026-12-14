@@ -121,7 +121,7 @@ struct ComposeProcessLifecycleTests {
             try output.fileHandleForWriting.write(contentsOf: Data("ose\ndocker compose".utf8))
             try output.fileHandleForWriting.close()
         }
-        try await io.waitForOutput()
+        _ = try await io.handleProcess(process: MockClientProcess(), log: Logger(label: "test.output"))
         try io.close()
         try stdout.fileHandleForWriting.close()
         try stderr.fileHandleForWriting.close()
@@ -129,33 +129,79 @@ struct ComposeProcessLifecycleTests {
         #expect(try stderr.fileHandleForReading.readToEnd() == Data("docker compose\ndocker compose".utf8))
     }
 
-    @Test
-    func failedHostWriteOverridesSuccessfulGuestExit() async throws {
+    @Test(arguments: [true, false])
+    func failedHostWritePreservesDiagnostics(guestExited: Bool) async throws {
         let destination = Pipe()
         let diagnostics = Pipe()
         let (drained, completion) = AsyncStream<ComposeProcessIO.OutputResult>.makeStream()
-        // Writing to a read end fails without sending SIGPIPE to the test process.
+        // Writing to a read end fails without sending SIGPIPE to the test runner.
         let output = ComposeProcessIO.output(to: destination.fileHandleForReading, rewriter: nil, completion: completion)
         let stderr = ComposeProcessIO.output(to: diagnostics.fileHandleForWriting, rewriter: nil, completion: completion)
         let io = ComposeProcessIO(stdin: nil, outputs: [output, stderr], drained: drained, console: nil)
+        defer { try? io.close() }
+        let idle = ScriptedClientProcess(exitOn: SIGTERM)
+        let exited = MockClientProcess()
+        let cancellation = ProcessCancellationController(process: exited)
+        let log = Logger(label: "test.output")
+        let command = Task {
+            if guestExited {
+                return try await io.waitForCompletion(
+                    of: exited, signals: AsyncStream { $0.finish() }, cancellation: cancellation, log: log
+                )
+            }
+            return try await io.handleProcess(process: idle, log: log)
+        }
+        defer { command.cancel() }
+        if guestExited { try await waitUntil { cancellation.exitConfirmed } }
         try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
+        if !guestExited {
+            // Release the wait even if the guest never receives the expected signal.
+            let terminated: Void? = try? await waitUntil { await !idle.signals.isEmpty }
+            await idle.exit()
+            #expect(terminated != nil)
+        }
         try #require(await waitForPipePeerClosure(output.fileHandleForWriting.fileDescriptor, events: POLLOUT))
         try stderr.fileHandleForWriting.write(contentsOf: Data("diagnostic".utf8))
         try stderr.fileHandleForWriting.close()
-        let process = MockClientProcess()
         do {
-            _ = try await io.handleProcess(process: process, log: Logger(label: "test.output"))
-            Issue.record("A failed host write was reported as success")
+            _ = try await command.value
+            Issue.record("A host write failure was lost")
         } catch {
-            let failure = error as NSError
-            #expect(failure.domain == NSPOSIXErrorDomain)
-            #expect(failure.code == EBADF)
+            #expect((error as NSError).domain == NSPOSIXErrorDomain)
+            #expect((error as NSError).code == EBADF)
         }
-        #expect(await process.recordedSignals().isEmpty)
-        try io.close()
-        try output.fileHandleForWriting.close()
+        #expect(await exited.recordedSignals().isEmpty)
+        #expect(await idle.signals == (guestExited ? [] : [SIGTERM]))
         try diagnostics.fileHandleForWriting.close()
         #expect(try diagnostics.fileHandleForReading.readToEnd() == Data("diagnostic".utf8))
+    }
+
+    @Test
+    func incompleteDrainCannotReportSuccess() async throws {
+        let (drained, completion) = AsyncStream<ComposeProcessIO.OutputResult>.makeStream()
+        let io = ComposeProcessIO(stdin: nil, outputs: [Pipe(), Pipe()], drained: drained, console: nil)
+        completion.yield(.success(()))
+        completion.finish()
+        await #expect(throws: CancellationError.self) {
+            try await io.handleProcess(process: MockClientProcess(), log: Logger(label: "test.drain"))
+        }
+    }
+
+    @Test
+    func cancelledDrainCannotReportSuccess() async throws {
+        let (pending, waiting) = AsyncStream.makeStream(of: Void.self)
+        let (results, completion) = AsyncStream<ComposeProcessIO.OutputResult>.makeStream()
+        let drained = AsyncStream<ComposeProcessIO.OutputResult>(unfolding: {
+            waiting.finish()
+            var iterator = results.makeAsyncIterator()
+            return await iterator.next()
+        })
+        let io = ComposeProcessIO(stdin: nil, outputs: [Pipe()], drained: drained, console: nil)
+        let command = Task { try await io.handleProcess(process: MockClientProcess(), log: Logger(label: "test.drain")) }
+        for await _ in pending {}
+        command.cancel()
+        await #expect(throws: CancellationError.self) { try await command.value }
+        completion.finish()
     }
 
     @Test
@@ -235,7 +281,7 @@ struct ComposeProcessLifecycleTests {
             let output = io.outputs[0]
             try io.outputs[1].fileHandleForWriting.close()
             try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
-            try await io.waitForOutput()
+            _ = try await io.handleProcess(process: MockClientProcess(), log: Logger(label: "test.output"))
             guard fcntl(writer, F_GETNOSIGPIPE) == 0,
                 pipePeerClosed(output.fileHandleForWriting.fileDescriptor, events: POLLOUT)
             else {

@@ -57,10 +57,10 @@ LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 swift test --filter captureEndsWithBothWri
   conflict detection, server-first replies, half-closed streams and watcher
   shutdown during creation, startup and reporting.
 - Help rewriting, Bash command completion and shared Bash, Zsh and Fish suggestions.
-- Process lifecycle: signal translation and forwarding during stalled terminal
-  resizes, withheld and late replies, failed waits with open pipes, broken
-  pipelines, host write errors, output draining, shared stdin flags,
-  cancellation races and bounded termination.
+- Process lifecycle tests cover startup failures, signal delivery during
+  startup and stalled resizes, failed waits, withheld replies and bounded
+  termination. I/O checks cover blocked stdin, shared flags, early pipe
+  closure, failed host writes with idle guests and cancelled output drains.
 
 `Tests/ComposeSupportTests` (portable):
 

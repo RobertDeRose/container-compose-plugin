@@ -17,7 +17,6 @@
 //===----------------------------------------------------------------------===//
 
 import ContainerAPIClient
-import ContainerizationExtras
 import ContainerizationOS
 import Darwin
 import Foundation
@@ -103,14 +102,13 @@ struct ComposeProcessIO: Sendable {
                     try Task.checkCancellation()
                     try await process.start()
                     try Task.checkCancellation()
-                    let status = try await waitForExit(of: process, signals: signalStream, cancellation: cancellation, log: log)
-                    try await waitForOutput()
-                    return status
+                    return try await waitForCompletion(of: process, signals: signalStream, cancellation: cancellation, log: log)
                 },
                 onCancel: {
                     cancellation.cancel()
                 })
             await cancellation.waitForCompletion()
+            try Task.checkCancellation()
             return status
         } catch {
             // A failed start or wait does not confirm exit: the guest process
@@ -121,6 +119,72 @@ struct ComposeProcessIO: Sendable {
             cancellation.cancel()
             await cancellation.waitForCompletion()
             throw error
+        }
+    }
+
+    /// Observes host writes and exit for a started guest.
+    ///
+    /// Exit or a write failure starts the drain deadline. The caller joins
+    /// any termination requests before releasing the command's pipes.
+    func waitForCompletion(
+        of process: any ClientProcess,
+        signals: AsyncStream<Int32>,
+        cancellation: ProcessCancellationController,
+        log: Logger
+    ) async throws -> Int32 {
+        enum Event {
+            case exit(Int32)
+            case output(OutputResult)
+            case deadline
+        }
+
+        return try await withThrowingTaskGroup(of: Event.self) { group in
+            defer { group.cancelAll() }
+            group.addTask {
+                .exit(try await waitForExit(of: process, signals: signals, cancellation: cancellation, log: log))
+            }
+            var pending = outputs.count
+            var status: Int32?
+            var writeFailure: (any Error)?
+            var deadlineStarted = false
+            let readOutput: @Sendable () async throws -> Event = {
+                var iterator = drained.makeAsyncIterator()
+                guard let result = await iterator.next() else { throw CancellationError() }
+                return .output(result)
+            }
+            if pending > 0 { group.addTask(operation: readOutput) }
+            do {
+                while let event = try await group.next() {
+                    switch event {
+                    case .exit(let code):
+                        status = code
+                    case .output(let result):
+                        pending -= 1
+                        if case .failure(let error) = result, writeFailure == nil {
+                            writeFailure = error
+                            cancellation.cancel()
+                        }
+                        if pending > 0 { group.addTask(operation: readOutput) }
+                    case .deadline:
+                        throw CancellationError()
+                    }
+                    if let status, pending == 0 {
+                        if let writeFailure { throw writeFailure }
+                        return status
+                    }
+                    if !deadlineStarted && (status != nil || writeFailure != nil) {
+                        deadlineStarted = true
+                        group.addTask {
+                            try await Task.sleep(for: .seconds(3))
+                            return .deadline
+                        }
+                    }
+                }
+                throw CancellationError()
+            } catch {
+                // A failed wait or a late diagnostic cannot erase the original write error.
+                throw writeFailure ?? error
+            }
         }
     }
 
@@ -175,20 +239,6 @@ struct ComposeProcessIO: Sendable {
         stdin?.close()
         for output in outputs { output.fileHandleForReading.readabilityHandler = nil }
         try console?.reset()
-    }
-
-    func waitForOutput() async throws {
-        guard !outputs.isEmpty else { return }
-        try await Timeout.run(seconds: 3) {
-            // Let the other stream finish so a failed write does not cut off diagnostics.
-            var firstFailure: (any Error)?
-            for await result in drained.prefix(outputs.count) {
-                if case .failure(let error) = result, firstFailure == nil {
-                    firstFailure = error
-                }
-            }
-            if let firstFailure { throw firstFailure }
-        }
     }
 }
 

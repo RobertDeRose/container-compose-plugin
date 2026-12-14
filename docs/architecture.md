@@ -142,12 +142,15 @@ The caller chooses the process lifetime.
   buffers signals during startup and forwards them once startup succeeds.
   A failed start releases the signal sources and preserves the startup error.
   Terminal resizing runs separately so a pending resize cannot delay
-  signal forwarding or the guest exit wait. After exit it cancels pending
-  resizes and drains output. The CLI ignores SIGPIPE in its own process and
+  signal forwarding or the guest exit wait. The CLI ignores SIGPIPE locally and
   treats a downstream reader closing early as a normal end of that stream.
-  Other host write errors fail the command even when the guest exits
-  successfully. A failed write closes the corresponding guest stream to
-  wake its writer while the other stream drains.
+  Other host write errors close the affected stream and trigger termination
+  if the guest is still running. The first write error is preserved even if
+  the guest exits successfully or the other stream stalls.
+
+  Guest exit or the first write failure starts a three-second drain deadline.
+  Success requires a confirmed exit and completion of every output stream.
+  Cancellation during the drain fails the command.
 
   A dedicated thread copies stdin with the same interruptible poll loop as
   the relays. Cleanup wakes and joins it even if the guest input pipe is
