@@ -139,7 +139,9 @@ a wait ends the local request without undoing the remote operation.
 The caller chooses the process lifetime.
 
 - **Forwarded commands** have no execution deadline. `ComposeProcessIO`
-  handles terminal resizing separately so a pending resize cannot delay
+  buffers signals during startup and forwards them once startup succeeds.
+  A failed start releases the signal sources and preserves the startup error.
+  Terminal resizing runs separately so a pending resize cannot delay
   signal forwarding or the guest exit wait. After exit it cancels pending
   resizes and drains output. The CLI ignores SIGPIPE in its own process and
   treats a downstream reader closing early as a normal end of that stream.

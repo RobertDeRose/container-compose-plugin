@@ -102,10 +102,21 @@ struct ComposeProcessIO: Sendable {
     }
 
     func handleProcess(process: ClientProcess, log: Logger) async throws -> Int32 {
-        let signals = AsyncSignalHandler.create(notify: [SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH])
-        let signalStream = signals.signals
+        // Buffer signals during startup. Own the sources directly so a failed
+        // start can finish the stream without reentering the handler's lock.
+        let (signalStream, sender) = AsyncStream.makeStream(of: Int32.self)
+        let sources = [SIGTERM, SIGINT, SIGUSR1, SIGUSR2, SIGWINCH].map { number in
+            signal(number, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: number)
+            source.setEventHandler { sender.yield(number) }
+            source.resume()
+            return source
+        }
+        defer {
+            for source in sources { source.cancel() }
+            sender.finish()
+        }
         let cancellation = ProcessCancellationController(process: process, log: log)
-        defer { signals.cancel() }
         do {
             let status = try await withTaskCancellationHandler(
                 operation: {

@@ -58,6 +58,24 @@ struct ProcessCancellationTests {
 
     // Signals reach every handler in a process. Keep them out of concurrent suites.
     @Test
+    func cancellationDuringStartupReturnsAfterEscalation() async {
+        await #expect(processExitsWith: .success) {
+            let process = BlockingStartProcess()
+            let task = Task {
+                try await ComposeProcessIO.withoutStreams.handleProcess(process: process, log: Logger(label: "test.startup"))
+            }
+            try await waitUntil { await process.startEntered }
+            task.cancel()
+            do {
+                _ = try await task.value
+                exit(1)
+            } catch is CancellationError {
+                guard await process.recordedSignals() == [SIGTERM, SIGKILL] else { exit(1) }
+            }
+        }
+    }
+
+    @Test
     func signalDuringStartupIsForwarded() async {
         await #expect(processExitsWith: .success) {
             let process = BlockingStartProcess()
