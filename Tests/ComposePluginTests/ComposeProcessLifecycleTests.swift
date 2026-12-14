@@ -22,14 +22,14 @@ struct ComposeProcessLifecycleTests {
         let guestInput = input.takeReadEnd()
         let guestOutput = output.takeWriteEnd()
         let process = MockClientProcess(startFails: true) {
-            #expect(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
-            #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
+            #expect(await waitForPipePeerClosure(guestInput.fileDescriptor, events: POLLIN))
+            #expect(await waitForPipePeerClosure(guestOutput.fileDescriptor, events: POLLOUT))
         }
         let guest = ComposePipedProcess(process: process, input: input.takeOwnedEnd(), output: output.takeOwnedEnd())
         await #expect(throws: ContainerizationError.self) {
             try await guest.start(initialInput: ComposeGuestBridge.activationLine, log: Logger(label: "test.start"))
         }
-        try #require(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
+        try #require(await waitForPipePeerClosure(guestInput.fileDescriptor, events: POLLIN))
         #expect(try guestInput.readToEnd() == nil)
         #expect(await process.recordedSignals() == [SIGTERM, SIGKILL])
     }
@@ -56,9 +56,10 @@ struct ComposeProcessLifecycleTests {
         try input.takeReadEnd().close()
         let writer = input.takeOwnedEnd()
         _ = fcntl(writer, F_SETNOSIGPIPE, 1)
+        try #require(await waitForPipePeerClosure(writer, events: POLLOUT))
         let guestOutput = output.takeWriteEnd()
         let process = MockClientProcess {
-            #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
+            #expect(await waitForPipePeerClosure(guestOutput.fileDescriptor, events: POLLOUT))
         }
         let guest = ComposePipedProcess(process: process, input: writer, output: output.takeOwnedEnd())
         await #expect(throws: (any Error).self) {
@@ -126,7 +127,7 @@ struct ComposeProcessLifecycleTests {
         let stderr = ComposeProcessIO.output(to: diagnostics.fileHandleForWriting, rewriter: nil, completion: completion)
         let io = ComposeProcessIO(stdin: nil, outputs: [output, stderr], drained: drained, console: nil, restoreBlockingInput: false)
         try output.fileHandleForWriting.write(contentsOf: Data("payload".utf8))
-        try await waitUntil { pipePeerClosed(output.fileHandleForWriting.fileDescriptor, events: POLLOUT) }
+        try #require(await waitForPipePeerClosure(output.fileHandleForWriting.fileDescriptor, events: POLLOUT))
         try stderr.fileHandleForWriting.write(contentsOf: Data("diagnostic".utf8))
         try stderr.fileHandleForWriting.close()
         let process = MockClientProcess()
@@ -250,8 +251,8 @@ struct ComposeProcessLifecycleTests {
         } catch let error as ContainerizationError {
             #expect(error.isCode(waitFails ? .interrupted : .timeout))
         }
-        #expect(pipePeerClosed(stdout.fileHandleForWriting.fileDescriptor, events: POLLOUT))
-        #expect(pipePeerClosed(stderr.fileHandleForWriting.fileDescriptor, events: POLLOUT))
+        #expect(await waitForPipePeerClosure(stdout.fileHandleForWriting.fileDescriptor, events: POLLOUT))
+        #expect(await waitForPipePeerClosure(stderr.fileHandleForWriting.fileDescriptor, events: POLLOUT))
     }
 
     @Test
@@ -312,10 +313,10 @@ struct ComposeProcessLifecycleTests {
 private actor MockClientProcess: ClientProcess {
     nonisolated let id = "mock"
     private let startFails: Bool
-    private let onKill: @Sendable () -> Void
+    private let onKill: @Sendable () async -> Void
     private var signals = [Int32]()
 
-    init(startFails: Bool = false, onKill: @escaping @Sendable () -> Void = {}) {
+    init(startFails: Bool = false, onKill: @escaping @Sendable () async -> Void = {}) {
         self.startFails = startFails
         self.onKill = onKill
     }
@@ -328,7 +329,7 @@ private actor MockClientProcess: ClientProcess {
 
     func kill(_ signal: Int32) async throws {
         signals.append(signal)
-        onKill()
+        await onKill()
     }
 
     func wait() async throws -> Int32 { 0 }
@@ -361,7 +362,13 @@ private actor BlockingComposeProcess: ClientProcess {
 }
 
 /// Checks the peer without reading buffered data or writing to a closed pipe.
-func pipePeerClosed(_ fd: Int32, events: Int32) -> Bool {
+private func pipePeerClosed(_ fd: Int32, events: Int32) -> Bool {
     var descriptor = pollfd(fd: fd, events: Int16(events), revents: 0)
     return poll(&descriptor, 1, 0) == 1 && descriptor.revents & Int16(POLLHUP | POLLERR) != 0
+}
+
+/// Concurrent posix_spawn calls can keep a pipe end alive until exec closes its copy.
+func waitForPipePeerClosure(_ fd: Int32, events: Int32) async -> Bool {
+    let closed: Void? = try? await waitUntil { pipePeerClosed(fd, events: events) }
+    return closed != nil
 }

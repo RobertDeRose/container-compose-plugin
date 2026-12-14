@@ -470,7 +470,7 @@ struct ComposeSocketForwarderTests {
             }
         }
         // The full pipe must have lost its writer before the guest starts reading.
-        #expect(pipePeerClosed(input[0], events: POLLIN))
+        #expect(await waitForPipePeerClosure(input[0], events: POLLIN))
     }
 
     @Test(arguments: [nil, SIGTERM] as [Int32?], [true, false])
@@ -496,7 +496,7 @@ struct ComposeSocketForwarderTests {
         try #require(returned)
         if clientDisconnected {
             // A pending guest write must no longer have a reader after drain.
-            #expect(pipePeerClosed(output[1], events: POLLOUT))
+            #expect(await waitForPipePeerClosure(output[1], events: POLLOUT))
         }
         #expect(await process.signals == (exitOn == nil ? [SIGTERM, SIGKILL] : [SIGTERM]))
     }

@@ -414,8 +414,8 @@ struct ComposePortForwarderTests {
         #expect(outcome == .stopped)
         #expect(await !process.started)
         #expect(await process.signals.isEmpty)
-        #expect(pipePeerClosed(guestInput.fileDescriptor, events: POLLIN))
-        #expect(pipePeerClosed(guestOutput.fileDescriptor, events: POLLOUT))
+        #expect(await waitForPipePeerClosure(guestInput.fileDescriptor, events: POLLIN))
+        #expect(await waitForPipePeerClosure(guestOutput.fileDescriptor, events: POLLOUT))
     }
 
     @Test(arguments: [true, false])
@@ -438,13 +438,13 @@ struct ComposePortForwarderTests {
             }
         }
         // The guest cannot exit until it sees EOF. Release its wait even if the check fails.
-        let closed: Void? = try? await waitUntil { pipePeerClosed(lifeline[0], events: POLLIN) }
+        let closed = await waitForPipePeerClosure(lifeline[0], events: POLLIN)
         await process.exit()
         #expect(await watcher.value == .stopped)
-        #expect(closed != nil)
+        #expect(closed)
         #expect(await process.signals == [SIGKILL])
         #expect(reports.values == (stopBeforeRegistration ? [] : [[80: "127.0.0.1"]]))
-        try await waitUntil { pipePeerClosed(output[1], events: POLLOUT) }
+        #expect(await waitForPipePeerClosure(output[1], events: POLLOUT))
     }
 
     /// A watcher that reported and then went quiet is stalled, not a
