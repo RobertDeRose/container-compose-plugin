@@ -24,7 +24,7 @@ jobs:
       # Release tags must be pushed as Robborg to trigger the machine image
       # workflow. The same token publishes the formula to the Homebrew tap.
       - id: app-token
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.ROBBORG_CLIENT_ID }}
           private-key: ${{ secrets.ROBBORG_PRIVATE_KEY }}
@@ -37,7 +37,7 @@ jobs:
           fetch-depth: 0
           token: ${{ steps.app-token.outputs.token }}
           persist-credentials: false
-      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           install: false
           cache: false
